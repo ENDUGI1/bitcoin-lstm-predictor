@@ -57,4 +57,5 @@ debug_*.py
 
 # Claude Code tooling (local AI-agent skills + lockfile — not source)
 .agents/
+.claude/
 skills-lock.json

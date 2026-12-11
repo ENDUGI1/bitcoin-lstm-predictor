@@ -36,11 +36,13 @@ TOKENS = {
     "accent_soft":    "rgba(224, 120, 86, 0.12)",
     "accent_border":  "rgba(224, 120, 86, 0.32)",
 
-    # Direction tints (desaturated — confidence via shape + position, not loud color)
-    "up":          "#9DA59E",
-    "up_soft":     "rgba(157, 165, 158, 0.12)",
-    "down":        "#A39189",
-    "down_soft":   "rgba(163, 145, 137, 0.12)",
+    # Direction tints — muted steel-blue / rose. Validated with the dataviz
+    # palette checker on #0F1011: CVD ΔE 12.6 (deutan), normal-vision ΔE 21.6.
+    # (The earlier sage/clay pair scored ΔE 5.3 — candles were near-identical.)
+    "up":          "#5A9FD0",
+    "up_soft":     "rgba(90, 159, 208, 0.12)",
+    "down":        "#C8607A",
+    "down_soft":   "rgba(200, 96, 122, 0.12)",
     "neutral":     "#7D8088",
     "neutral_soft":"rgba(125, 128, 136, 0.10)",
 
@@ -154,10 +156,12 @@ CSS = """
     --qq-accent-border:  rgba(224, 120, 86, 0.32);
 
     /* Direction tints */
-    --qq-up:        #9DA59E;
-    --qq-up-soft:   rgba(157, 165, 158, 0.12);
-    --qq-down:      #A39189;
-    --qq-down-soft: rgba(163, 145, 137, 0.12);
+    --qq-up:        #5A9FD0;
+    --qq-up-soft:   rgba(90, 159, 208, 0.12);
+    --qq-up-border: rgba(90, 159, 208, 0.28);
+    --qq-down:      #C8607A;
+    --qq-down-soft: rgba(200, 96, 122, 0.12);
+    --qq-down-border: rgba(200, 96, 122, 0.28);
     --qq-warning:   #C9A06E;
     --qq-warning-soft: rgba(201, 160, 110, 0.12);
 
@@ -363,8 +367,8 @@ h1, h2, h3, h4, h5, h6,
     letter-spacing: 0.04em;
     line-height: 1;
 }
-.qq-pill-up      { background: var(--qq-up-soft);      color: var(--qq-up);      border: 1px solid rgba(157,165,158,0.24); }
-.qq-pill-down    { background: var(--qq-down-soft);    color: var(--qq-down);    border: 1px solid rgba(163,145,137,0.24); }
+.qq-pill-up      { background: var(--qq-up-soft);      color: var(--qq-up);      border: 1px solid var(--qq-up-border); }
+.qq-pill-down    { background: var(--qq-down-soft);    color: var(--qq-down);    border: 1px solid var(--qq-down-border); }
 .qq-pill-neutral { background: rgba(125,128,136,0.10); color: var(--qq-text-muted); border: 1px solid var(--qq-border-default); }
 .qq-pill-accent  { background: var(--qq-accent-soft);  color: var(--qq-accent);  border: 1px solid var(--qq-accent-border); }
 .qq-pill-warning { background: var(--qq-warning-soft); color: var(--qq-warning); border: 1px solid rgba(201,160,110,0.24); }
@@ -391,7 +395,7 @@ h1, h2, h3, h4, h5, h6,
     align-items: center;
     justify-content: space-between;
     padding: var(--qq-space-3) 0;
-    margin-bottom: var(--qq-space-8);
+    margin-bottom: var(--qq-space-5);
     border-bottom: 1px solid var(--qq-border-subtle);
 }
 .qq-hero-strip .qq-brand {
@@ -416,7 +420,8 @@ h1, h2, h3, h4, h5, h6,
 
 /* Page header (hero h1) */
 .qq-page-header {
-    margin: var(--qq-space-2) 0 var(--qq-space-10) 0;
+    /* Sits under the view switcher, so it needs real separation from it. */
+    margin: var(--qq-space-8) 0 var(--qq-space-10) 0;
     display: grid;
     grid-template-columns: 1fr auto;
     gap: var(--qq-space-6);
@@ -780,6 +785,228 @@ div[data-testid="stDataFrame"] {
 .stMarkdown a:hover { border-bottom-color: var(--qq-accent); }
 
 /* ============================================================
+   SEGMENTED CONTROL + PILLS (st.segmented_control / st.pills)
+   ============================================================ */
+div[data-testid="stButtonGroup"] { gap: 6px; }
+button[data-testid="stBaseButton-segmented_control"],
+button[data-testid="stBaseButton-segmented_controlActive"] {
+    background: transparent !important;
+    border: 1px solid var(--qq-border-default) !important;
+    color: var(--qq-text-muted) !important;
+    min-height: 34px !important;
+    padding: 6px 16px !important;
+    transition: color var(--qq-duration-fast) var(--qq-ease),
+                background var(--qq-duration-fast) var(--qq-ease),
+                border-color var(--qq-duration-fast) var(--qq-ease) !important;
+}
+button[data-testid="stBaseButton-segmented_control"]:hover {
+    color: var(--qq-text-primary) !important;
+    border-color: var(--qq-border-strong) !important;
+}
+button[data-testid="stBaseButton-segmented_controlActive"] {
+    background: var(--qq-surface-overlay) !important;
+    color: var(--qq-text-primary) !important;
+    border-color: var(--qq-border-strong) !important;
+    box-shadow: inset 0 -2px 0 var(--qq-accent) !important;
+}
+button[data-testid^="stBaseButton-segmented_control"] p,
+button[data-testid^="stBaseButton-pills"] p {
+    font-family: var(--qq-font-mono) !important;
+    font-size: 12px !important;
+    letter-spacing: 0.04em !important;
+    margin: 0 !important;
+    color: inherit !important;
+}
+button[data-testid="stBaseButton-pills"],
+button[data-testid="stBaseButton-pillsActive"] {
+    border-radius: 999px !important;
+    min-height: 30px !important;
+    padding: 4px 12px !important;
+    background: transparent !important;
+    border: 1px solid var(--qq-border-default) !important;
+    color: var(--qq-text-muted) !important;
+}
+button[data-testid="stBaseButton-pills"]:hover { color: var(--qq-text-primary) !important; }
+button[data-testid="stBaseButton-pillsActive"] {
+    background: var(--qq-accent-soft) !important;
+    border-color: var(--qq-accent-border) !important;
+    color: var(--qq-text-primary) !important;
+}
+button[data-testid^="stBaseButton-pills"] p { font-size: 11.5px !important; }
+
+
+/* ============================================================
+   DATA TABLE (static HTML — numbers right-aligned, tabular)
+   ============================================================ */
+.qq-table-wrap {
+    background: var(--qq-surface-elevated);
+    border: 1px solid var(--qq-border-subtle);
+    border-radius: var(--qq-radius-md);
+    overflow-x: auto;
+}
+table.qq-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--qq-font-mono);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--qq-text-secondary);
+}
+table.qq-table th {
+    text-align: left;
+    font-size: 10.5px;
+    font-weight: 500;
+    letter-spacing: 0.10em;
+    text-transform: uppercase;
+    color: var(--qq-text-muted);
+    padding: 12px 16px 10px 16px;
+    border-bottom: 1px solid var(--qq-border-default);
+    white-space: nowrap;
+}
+table.qq-table td {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--qq-border-subtle);
+    white-space: nowrap;
+}
+/* Streamlit's markdown styles draw a full grid; keep horizontal hairlines only. */
+table.qq-table, table.qq-table th, table.qq-table td,
+table.qq-table tr, table.qq-table thead, table.qq-table tbody {
+    border-left: none !important;
+    border-right: none !important;
+    border-top: none !important;
+    background: transparent;
+}
+table.qq-table { margin: 0 !important; }
+table.qq-table tr:last-child td { border-bottom: none; }
+table.qq-table .qq-num { text-align: right; }
+table.qq-table td:first-child { color: var(--qq-text-primary); font-family: var(--qq-font-sans); font-size: 13px; font-weight: 500; }
+table.qq-table tr.qq-row-hl td { background: var(--qq-accent-soft); }
+table.qq-table tr.qq-row-muted td { color: var(--qq-text-faint); }
+table.qq-table tr.qq-row-muted td:first-child { color: var(--qq-text-muted); }
+
+/* ============================================================
+   SCALE BAR — diverging cold ↔ hot track with a value marker
+   ============================================================ */
+.qq-scale { margin: var(--qq-space-5) 0 var(--qq-space-2) 0; }
+.qq-scale-track {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: linear-gradient(90deg,
+        rgba(90,159,208,0.85) 0%,
+        rgba(125,128,136,0.30) 50%,
+        rgba(224,120,86,0.85) 100%);
+}
+.qq-scale-marker {
+    position: absolute;
+    top: -5px;
+    width: 3px;
+    height: 18px;
+    margin-left: -1.5px;
+    border-radius: 2px;
+    background: var(--qq-text-primary);
+    box-shadow: 0 0 0 2px var(--qq-surface-elevated);
+}
+.qq-scale-ticks {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 10px;
+    font-family: var(--qq-font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.06em;
+    color: var(--qq-text-muted);
+    text-transform: uppercase;
+}
+
+/* KPI grid — equal-height cards in one row (Streamlit columns don't stretch) */
+.qq-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(var(--qq-kpi-cols, 4), minmax(0, 1fr));
+    gap: var(--qq-space-4);
+    align-items: stretch;
+}
+.qq-kpi-grid > .qq-card-primary { padding: var(--qq-space-5) var(--qq-space-6); }
+@media (max-width: 1024px) { .qq-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px)  { .qq-kpi-grid { grid-template-columns: 1fr; } }
+
+/* KPI value (smaller sibling of qq-metric-hero) */
+.qq-kpi-value {
+    font-family: var(--qq-font-mono);
+    font-size: 30px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--qq-text-primary);
+    line-height: 1.1;
+    margin: 10px 0 10px 0;
+}
+.qq-kpi-foot {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--qq-border-subtle);
+    font-family: var(--qq-font-mono);
+    font-size: 11.5px;
+    color: var(--qq-text-muted);
+    line-height: 1.6;
+}
+
+/* Prose note under a chart / table */
+.qq-note {
+    margin: 12px 0 0 0;
+    font-family: var(--qq-font-sans);
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--qq-text-muted);
+    max-width: 78ch;
+}
+.qq-note strong { color: var(--qq-text-secondary); font-weight: 600; }
+
+/* Callouts */
+.qq-callout {
+    padding: 14px 18px;
+    border: 1px solid var(--qq-border-subtle);
+    border-left: 2px solid var(--qq-text-muted);
+    border-radius: var(--qq-radius-md);
+    background: var(--qq-surface-elevated);
+    font-family: var(--qq-font-sans);
+    font-size: 13px;
+    color: var(--qq-text-secondary);
+    line-height: 1.65;
+}
+.qq-callout strong { color: var(--qq-text-primary); font-weight: 600; }
+.qq-callout.qq-callout-warning { border-left-color: var(--qq-warning); background: var(--qq-warning-soft); }
+.qq-callout.qq-callout-accent  { border-left-color: var(--qq-accent); }
+
+/* Empty / unavailable state */
+.qq-empty {
+    padding: 28px 24px;
+    border: 1px dashed var(--qq-border-default);
+    border-radius: var(--qq-radius-md);
+    text-align: center;
+    color: var(--qq-text-muted);
+    font-family: var(--qq-font-sans);
+    font-size: 13px;
+    line-height: 1.55;
+}
+
+/* Two-column split inside a card (collapses on narrow screens) */
+.qq-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    gap: var(--qq-space-8);
+    align-items: start;
+}
+@media (max-width: 900px) { .qq-split { grid-template-columns: 1fr; } }
+
+/* Source line under sections */
+.qq-source {
+    margin-top: 10px;
+    font-family: var(--qq-font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.04em;
+    color: var(--qq-text-faint);
+}
+
+/* ============================================================
    RESPONSIVE
    ============================================================ */
 @media (max-width: 1024px) {
@@ -791,6 +1018,7 @@ div[data-testid="stDataFrame"] {
 @media (max-width: 768px) {
     div[data-testid="stMetricValue"] { font-size: 24px !important; }
     .qq-metric-hero { font-size: 32px; }
+    .qq-kpi-value { font-size: 24px; }
     .qq-hero-strip { flex-direction: column; align-items: flex-start; gap: var(--qq-space-2); }
     .qq-section-header { flex-direction: column; align-items: flex-start; gap: var(--qq-space-2); }
     .qq-section-header .qq-eyebrow { text-align: left; }
@@ -912,3 +1140,92 @@ def meter_bar(value_pct: float, segment: str = "auto") -> str:
         f'  <div class="qq-meter-fill qq-{segment}" style="width: {pct:.1f}%"></div>'
         f'</div>'
     )
+
+
+def kpi_card(eyebrow_text: str, value: str, sub_html: str = "", foot_html: str = "",
+             primary: bool = False) -> str:
+    """Compact metric card: eyebrow, mono value, a pill row, optional footer."""
+    foot = f'<div class="qq-kpi-foot">{foot_html}</div>' if foot_html else ""
+    return (
+        f'<div class="{"qq-card-primary" if primary else "qq-card"}">'
+        f'  <div class="qq-eyebrow">{eyebrow_text}</div>'
+        f'  <div class="qq-kpi-value">{value}</div>'
+        f'  <div>{sub_html}</div>'
+        f'  {foot}'
+        f'</div>'
+    )
+
+
+def kpi_grid(cards, columns: int = 4) -> str:
+    """Lay KPI cards out in one equal-height row (collapses to 2 / 1 columns)."""
+    return f'<div class="qq-kpi-grid" style="--qq-kpi-cols:{columns};">{"".join(cards)}</div>'
+
+
+def unavailable_card(eyebrow_text: str, reason: str) -> str:
+    return (
+        '<div class="qq-card">'
+        f'  <div class="qq-eyebrow">{eyebrow_text}</div>'
+        '  <div class="qq-kpi-value" style="color:var(--qq-text-faint);">—</div>'
+        f'  <span class="qq-pill qq-pill-neutral">Unavailable</span>'
+        f'  <div class="qq-kpi-foot">{reason}</div>'
+        '</div>'
+    )
+
+
+def scale_bar(value: float, ticks=("Cold", "Neutral", "Hot"), lo: float = 0, hi: float = 100) -> str:
+    """Diverging cold↔hot track. value is placed linearly between lo and hi."""
+    pct = 0.0 if hi == lo else max(0.0, min(100.0, (value - lo) / (hi - lo) * 100))
+    tick_html = "".join(f"<span>{t}</span>" for t in ticks)
+    return (
+        '<div class="qq-scale" role="img" '
+        f'aria-label="{value:.0f} on a scale from {ticks[0]} to {ticks[-1]}">'
+        '  <div class="qq-scale-track">'
+        f'    <div class="qq-scale-marker" style="left:{pct:.1f}%;"></div>'
+        '  </div>'
+        f'  <div class="qq-scale-ticks">{tick_html}</div>'
+        '</div>'
+    )
+
+
+def table(columns, rows, numeric=(), row_classes=None) -> str:
+    """Static HTML table. columns: list[str]; rows: list[list[str]] (pre-formatted).
+    numeric: indexes of right-aligned columns. row_classes: optional list[str]."""
+    numeric = set(numeric)
+    head = "".join(
+        f'<th class="{"qq-num" if i in numeric else ""}">{c}</th>' for i, c in enumerate(columns)
+    )
+    body = []
+    for r_i, row in enumerate(rows):
+        cls = (row_classes[r_i] if row_classes else "") or ""
+        cells = "".join(
+            f'<td class="{"qq-num" if i in numeric else ""}">{v}</td>' for i, v in enumerate(row)
+        )
+        body.append(f'<tr class="{cls}">{cells}</tr>')
+    return (
+        '<div class="qq-table-wrap"><table class="qq-table">'
+        f'<thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody>'
+        '</table></div>'
+    )
+
+
+def note(html: str) -> str:
+    return f'<div class="qq-note">{html}</div>'
+
+
+def callout(html: str, variant: str = "") -> str:
+    """variant: '' | 'warning' | 'accent'"""
+    cls = f" qq-callout-{variant}" if variant else ""
+    return f'<div class="qq-callout{cls}">{html}</div>'
+
+
+def empty_state(title: str, body: str) -> str:
+    return (
+        '<div class="qq-empty">'
+        f'  <div class="qq-eyebrow" style="margin-bottom:8px;">{title}</div>'
+        f'  <div style="max-width:52ch; margin:0 auto;">{body}</div>'
+        '</div>'
+    )
+
+
+def source_line(text: str) -> str:
+    return f'<div class="qq-source">{text}</div>'

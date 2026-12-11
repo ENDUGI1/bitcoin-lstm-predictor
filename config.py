@@ -74,8 +74,8 @@ COLOR_TEXT        = "#F1EFEC"  # Cream paper text
 COLOR_TEXT_MUTED  = "#7D8088"  # Slate muted
 COLOR_SURFACE     = "#0F1011"  # App base
 COLOR_ELEVATED    = "#16181B"  # Card surface
-COLOR_UP          = "#9DA59E"  # Direction up (slate-sage)
-COLOR_DOWN        = "#A39189"  # Direction down (slate-clay)
+COLOR_UP          = "#5A9FD0"  # Direction up (steel blue, CVD-safe vs down)
+COLOR_DOWN        = "#C8607A"  # Direction down (muted rose)
 COLOR_WARNING_NEW = "#C9A06E"  # Warm warning
 
 # Legacy aliases — kept so any existing reference still resolves.

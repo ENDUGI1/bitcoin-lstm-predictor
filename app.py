@@ -19,6 +19,13 @@ import config
 import styles
 from styles import TOKENS, PLOTLY_THEME, PLOTLY_AXIS, ICONS
 
+# Market intelligence views (sentiment, on-chain, derivatives, liquidity, toolkit)
+import market_intel as mi
+import intel_views
+
+VIEWS = ["Forecast", "Market pulse", "Liquidity", "Toolkit"]
+CHART_OVERLAYS = ["EMA 21", "EMA 55", "EMA 200", "Bollinger 20·2", "VWAP"]
+
 # ==================== LOGGING SETUP ====================
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL),
@@ -1161,7 +1168,45 @@ def create_pattern_chart(df_features, sequence_length=60):
     return fig
 
 # ==================== VISUALISASI CHART UTAMA ====================
-def create_main_chart(df, df_features):
+def _add_price_overlays(fig, df, overlays, n_last=100):
+    """Overlay trend/volatility studies on the price panel.
+
+    Computed on the full 500-candle frame, then sliced to the visible window, so
+    long lookbacks (EMA 200) are warmed up instead of starting mid-chart.
+    """
+    close = df['Close']
+    x = df.index[-n_last:]
+
+    def _line(series, name, color, width=1.2, dash=None):
+        fig.add_trace(go.Scatter(
+            x=x, y=series.iloc[-n_last:], name=name, mode='lines',
+            line=dict(color=color, width=width, dash=dash),
+            hovertemplate=f'{name} <b>$%{{y:,.0f}}</b><extra></extra>',
+        ), row=1, col=1)
+
+    if "Bollinger 20·2" in overlays:
+        mid, upper, lower = mi.bollinger(close, 20, 2.0)
+        band_line = dict(color="rgba(241,239,236,0.22)", width=1)
+        fig.add_trace(go.Scatter(x=x, y=upper.iloc[-n_last:], name='BB upper', mode='lines',
+                                 line=band_line, showlegend=False,
+                                 hovertemplate='BB upper <b>$%{y:,.0f}</b><extra></extra>'),
+                      row=1, col=1)
+        fig.add_trace(go.Scatter(x=x, y=lower.iloc[-n_last:], name='Bollinger 20·2', mode='lines',
+                                 line=band_line, fill='tonexty',
+                                 fillcolor="rgba(241,239,236,0.035)",
+                                 hovertemplate='BB lower <b>$%{y:,.0f}</b><extra></extra>'),
+                      row=1, col=1)
+    if "EMA 21" in overlays:
+        _line(mi.ema(close, 21), "EMA 21", TOKENS["text_secondary"])
+    if "EMA 55" in overlays:
+        _line(mi.ema(close, 55), "EMA 55", TOKENS["text_muted"])
+    if "EMA 200" in overlays:
+        _line(mi.ema(close, 200), "EMA 200", TOKENS["accent"], width=1.4)
+    if "VWAP" in overlays and 'Volume' in df.columns:
+        _line(mi.session_vwap(df), "VWAP", TOKENS["text_primary"], width=1.1, dash='dot')
+
+
+def create_main_chart(df, df_features, overlays=()):
     # Slice last 100 candles
     df_viz = df.iloc[-100:]
     df_feat = df_features.iloc[-100:]
@@ -1191,6 +1236,9 @@ def create_main_chart(df, df_features):
         showlegend=False,
     ), row=1, col=1)
 
+    if overlays:
+        _add_price_overlays(fig, df, overlays)
+
     # 2. RSI line — muted secondary, thin. Threshold guides are dashed faint lines.
     fig.add_trace(go.Scatter(
         x=df_feat.index, y=df_feat['RSI_14'],
@@ -1201,9 +1249,9 @@ def create_main_chart(df, df_features):
     ), row=2, col=1)
 
     fig.add_hline(y=70, line_dash="dot", line_width=1,
-                  line_color="rgba(163,145,137,0.45)", row=2, col=1)
+                  line_color="rgba(200,96,122,0.45)", row=2, col=1)
     fig.add_hline(y=30, line_dash="dot", line_width=1,
-                  line_color="rgba(157,165,158,0.45)", row=2, col=1)
+                  line_color="rgba(90,159,208,0.45)", row=2, col=1)
     fig.add_hline(y=50, line_dash="dot", line_width=1,
                   line_color="rgba(241,239,236,0.06)", row=2, col=1)
 
@@ -1263,6 +1311,65 @@ def create_main_chart(df, df_features):
     }
     fig.update_layout(**main_chart_layout)
     return fig
+
+# ==================== VIEW HELPERS ====================
+def _keep_view_selected():
+    """Clicking the active segment deselects it; restore the previous view instead."""
+    if st.session_state.get("qq_view") is None:
+        st.session_state["qq_view"] = st.session_state.get("qq_view_last", "Forecast")
+
+
+def render_footer():
+    """Shared footer for every view."""
+    st.markdown(f"""
+        <div style="margin-top:80px; padding:32px 0 24px 0;
+                    border-top:1px solid var(--qq-border-subtle);">
+            <div style="display:flex; flex-wrap:wrap; gap:32px;
+                        justify-content:space-between; align-items:flex-start;">
+                <div style="max-width:48ch;">
+                    <div class="qq-eyebrow" style="margin-bottom:10px;">Project</div>
+                    <div style="font-family:var(--qq-font-sans); font-size:15px;
+                                font-weight:600; color:var(--qq-text-primary);
+                                line-height:1.4;">
+                        Bitcoin intraday forecasting with LSTM, RSI and MACD
+                    </div>
+                    <div style="font-family:var(--qq-font-sans); font-size:13px;
+                                color:var(--qq-text-muted); margin-top:6px; line-height:1.55;">
+                        {config.APP_SUBTITLE}
+                    </div>
+                </div>
+                <div>
+                    <div class="qq-eyebrow" style="margin-bottom:10px;">Author</div>
+                    <div style="font-family:var(--qq-font-sans); font-size:14px;
+                                font-weight:600; color:var(--qq-text-primary);">
+                        {config.AUTHOR_NAME}
+                    </div>
+                    <div style="font-family:var(--qq-font-mono); font-size:12px;
+                                color:var(--qq-text-muted); margin-top:4px;">
+                        {config.AUTHOR_NIM} · {config.AUTHOR_PROGRAM}
+                    </div>
+                </div>
+                <div>
+                    <div class="qq-eyebrow" style="margin-bottom:10px;">Stack</div>
+                    <div style="font-family:var(--qq-font-mono); font-size:12px;
+                                color:var(--qq-text-secondary); line-height:1.7;">
+                        Streamlit · TensorFlow · Plotly<br/>
+                        Binance · OKX · Hyperliquid<br/>
+                        CoinMetrics · alternative.me
+                    </div>
+                </div>
+            </div>
+            <div style="margin-top:32px; padding-top:18px;
+                        border-top:1px solid var(--qq-border-subtle);
+                        display:flex; justify-content:space-between; flex-wrap:wrap; gap:12px;
+                        font-family:var(--qq-font-mono); font-size:11px;
+                        color:var(--qq-text-faint); letter-spacing:0.04em;">
+                <span>© {config.COPYRIGHT_YEAR} · {config.AUTHOR_NAME}</span>
+                <span>Skripsi · {config.AUTHOR_PROGRAM}</span>
+            </div>
+        </div>
+    """, unsafe_allow_html=True)
+
 
 # ==================== MAIN APP LAYOUT ====================
 def main():
@@ -1431,6 +1538,9 @@ def main():
                             st.error(f"Backtest failed: {error}")
                         elif metrics:
                             st.session_state['backtest_results'] = metrics
+                            # Results render in the Forecast view — take the user there.
+                            # (Safe: the view switcher widget is created later in this run.)
+                            st.session_state['qq_view'] = "Forecast"
                             st.success("Backtest complete.")
                             st.rerun()
                         else:
@@ -1599,6 +1709,51 @@ You will receive alerts here.
         unsafe_allow_html=True,
     )
 
+    # Indicator readings — needed by Telegram alerts regardless of the active view.
+    rsi_val    = df_full['RSI_14'].iloc[-1]
+    macd_val   = df_full['MACD_12_26_9'].iloc[-1]
+    signal_val = df_full['MACDs_12_26_9'].iloc[-1]
+    hist       = macd_val - signal_val
+
+    # Check and send Telegram alerts (if enabled)
+    if 'alert_settings' in st.session_state and st.session_state.get('alert_settings'):
+        bot_token = st.session_state.get('telegram_bot_token', '')
+        chat_id = st.session_state.get('telegram_chat_id', '')
+
+        if bot_token and chat_id:
+            alerts_sent = check_and_send_alerts(
+                bot_token,
+                chat_id,
+                rsi_val,
+                macd_val,
+                signal_val,
+                current_price,
+                st.session_state['alert_settings']
+            )
+
+            if alerts_sent:
+                logger.info(f"Alerts sent: {', '.join(alerts_sent)}")
+
+    # VIEW SWITCHER — each view only fetches what it renders.
+    # Seeded through Session State (not `default=`) because the sidebar's backtest
+    # handler also writes this key; mixing both makes Streamlit warn.
+    st.session_state.setdefault("qq_view", "Forecast")
+    view = st.segmented_control(
+        "View", VIEWS, key="qq_view",
+        on_change=_keep_view_selected, label_visibility="collapsed",
+    ) or st.session_state.get("qq_view_last", "Forecast")
+    st.session_state["qq_view_last"] = view
+
+    if view != "Forecast":
+        if view == "Market pulse":
+            intel_views.render_market_pulse()
+        elif view == "Liquidity":
+            intel_views.render_liquidity()
+        elif view == "Toolkit":
+            intel_views.render_toolkit(current_price)
+        render_footer()
+        return
+
     # 2. PAGE HEADER — h1 + subtitle + meta (timestamps)
     meta_html = (
         f'<div>Last candle&nbsp;&nbsp;{last_candle_time.strftime("%H:%M")} UTC</div>'
@@ -1617,11 +1772,7 @@ You will receive alerts here.
 
     # ===== METRICS ROW =====
     # Custom HTML cards so the primary one can carry the accent border-left.
-    rsi_val    = df_full['RSI_14'].iloc[-1]
-    macd_val   = df_full['MACD_12_26_9'].iloc[-1]
-    signal_val = df_full['MACDs_12_26_9'].iloc[-1]
-    hist       = macd_val - signal_val
-
+    # (rsi_val / macd_val / signal_val / hist are computed above the view switcher.)
     if   rsi_val > 70: rsi_label, rsi_variant = "Overbought", "down"
     elif rsi_val < 30: rsi_label, rsi_variant = "Oversold",   "up"
     else:              rsi_label, rsi_variant = "Neutral",    "neutral"
@@ -1679,27 +1830,7 @@ You will receive alerts here.
         )
         st.markdown(_metric_card_html("MACD  ·  12·26·9", f"{macd_val:.2f}", sub),
                     unsafe_allow_html=True)
-    
-    # Check and send Telegram alerts (if enabled)
-    if 'alert_settings' in st.session_state and st.session_state.get('alert_settings'):
-        bot_token = st.session_state.get('telegram_bot_token', '')
-        chat_id = st.session_state.get('telegram_chat_id', '')
-        
-        if bot_token and chat_id:
-            alerts_sent = check_and_send_alerts(
-                bot_token, 
-                chat_id, 
-                rsi_val, 
-                macd_val, 
-                signal_val, 
-                current_price,
-                st.session_state['alert_settings']
-            )
-            
-            if alerts_sent:
-                logger.info(f"Alerts sent: {', '.join(alerts_sent)}")
-    
-    
+
     # (Timestamps and data source live in the hero strip + page header already.)
 
     # ===== MARKET ACTIVITY =====
@@ -1707,7 +1838,11 @@ You will receive alerts here.
         styles.section_header("Market activity", "PAST 100 CANDLES · 25h"),
         unsafe_allow_html=True,
     )
-    st.plotly_chart(create_main_chart(df_raw, df_full), use_container_width=True,
+    overlays = st.pills(
+        "Overlays", CHART_OVERLAYS, selection_mode="multi",
+        default=["EMA 21", "EMA 55"], key="chart_overlays", label_visibility="collapsed",
+    ) or []
+    st.plotly_chart(create_main_chart(df_raw, df_full, overlays), use_container_width=True,
                     config={"displayModeBar": False})
 
     # TradingView Interactive Chart — LAZY MOUNT.
@@ -2075,54 +2210,7 @@ Disclaimer: For reference only, not financial advice.
                 </div>
             """, unsafe_allow_html=True)
 
-    # ===== FOOTER =====
-    st.markdown(f"""
-        <div style="margin-top:80px; padding:32px 0 24px 0;
-                    border-top:1px solid var(--qq-border-subtle);">
-            <div style="display:flex; flex-wrap:wrap; gap:32px;
-                        justify-content:space-between; align-items:flex-start;">
-                <div style="max-width:48ch;">
-                    <div class="qq-eyebrow" style="margin-bottom:10px;">Project</div>
-                    <div style="font-family:var(--qq-font-sans); font-size:15px;
-                                font-weight:600; color:var(--qq-text-primary);
-                                line-height:1.4;">
-                        Bitcoin intraday forecasting with LSTM, RSI and MACD
-                    </div>
-                    <div style="font-family:var(--qq-font-sans); font-size:13px;
-                                color:var(--qq-text-muted); margin-top:6px; line-height:1.55;">
-                        {config.APP_SUBTITLE}
-                    </div>
-                </div>
-                <div>
-                    <div class="qq-eyebrow" style="margin-bottom:10px;">Author</div>
-                    <div style="font-family:var(--qq-font-sans); font-size:14px;
-                                font-weight:600; color:var(--qq-text-primary);">
-                        {config.AUTHOR_NAME}
-                    </div>
-                    <div style="font-family:var(--qq-font-mono); font-size:12px;
-                                color:var(--qq-text-muted); margin-top:4px;">
-                        {config.AUTHOR_NIM} · {config.AUTHOR_PROGRAM}
-                    </div>
-                </div>
-                <div>
-                    <div class="qq-eyebrow" style="margin-bottom:10px;">Stack</div>
-                    <div style="font-family:var(--qq-font-mono); font-size:12px;
-                                color:var(--qq-text-secondary); line-height:1.7;">
-                        Streamlit · TensorFlow<br/>
-                        Plotly · Binance API
-                    </div>
-                </div>
-            </div>
-            <div style="margin-top:32px; padding-top:18px;
-                        border-top:1px solid var(--qq-border-subtle);
-                        display:flex; justify-content:space-between; flex-wrap:wrap; gap:12px;
-                        font-family:var(--qq-font-mono); font-size:11px;
-                        color:var(--qq-text-faint); letter-spacing:0.04em;">
-                <span>© {config.COPYRIGHT_YEAR} · {config.AUTHOR_NAME}</span>
-                <span>Skripsi · {config.AUTHOR_PROGRAM}</span>
-            </div>
-        </div>
-    """, unsafe_allow_html=True)
+    render_footer()
 
 if __name__ == "__main__":
     main()
