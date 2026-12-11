@@ -9,6 +9,7 @@ import joblib
 import numpy as np
 import pytest
 import tensorflow as tf
+from sklearn.exceptions import InconsistentVersionWarning
 
 import config
 
@@ -17,7 +18,9 @@ import config
 def artifacts():
     model = tf.keras.models.load_model(config.MODEL_PATH)
     with warnings.catch_warnings():
-        warnings.simplefilter("error")          # a version-mismatch warning fails the test
+        # Unpickling with a different scikit-learn than the one that saved the
+        # scaler can silently change results, so that warning fails the test.
+        warnings.simplefilter("error", InconsistentVersionWarning)
         scaler = joblib.load(config.SCALER_PATH)
     return model, scaler
 
