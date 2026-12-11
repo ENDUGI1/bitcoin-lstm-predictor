@@ -313,7 +313,7 @@ def _section_sentiment(fng, err, oc):
         win = _segmented("Fear & Greed window", ["90D", "1Y", "All"], "1Y", "fng_window")
         days = {"90D": 90, "1Y": 365, "All": None}[win]
         st.plotly_chart(_fig_fng(fng, oc["price"] if oc is not None else None, days),
-                        use_container_width=True, config=CHART_CONFIG)
+                        width="stretch", config=CHART_CONFIG)
 
     if oc is None:
         return
@@ -435,7 +435,7 @@ def _section_valuation(oc, err, mvrv_now, mvrv_pct, mayer_now):
 
     win = _segmented("MVRV window", ["1Y", "4Y", "All"], "All", "mvrv_window")
     st.plotly_chart(_fig_mvrv(oc, {"1Y": 1, "4Y": 4, "All": None}[win]),
-                    use_container_width=True, config=CHART_CONFIG)
+                    width="stretch", config=CHART_CONFIG)
 
     _eyebrow_row("What followed, historically · BTC forward return by MVRV zone")
     sample = _segmented("MVRV sample", ["Since 2014", "Full history"], "Since 2014", "mvrv_sample")
@@ -593,7 +593,7 @@ def _section_derivatives(dv, dv_err, oi_pack, oi_err, ls_pack, ls_err, k1h):
 
     if oi_pack is not None:
         _eyebrow_row("Open interest · last 30 days")
-        st.plotly_chart(_fig_oi(oi_pack[0], oi_pack[1], k1h), use_container_width=True,
+        st.plotly_chart(_fig_oi(oi_pack[0], oi_pack[1], k1h), width="stretch",
                         config=CHART_CONFIG)
         _md(styles.note("Rising open interest with rising price means new longs are driving the "
                         "move; rising open interest into falling price means new shorts. Falling "
@@ -793,7 +793,7 @@ def _section_liquidation_heatmap(data: LiquidityData):
     if heat is None:
         _unavailable("Binance spot klines", data.heat_err)
         return
-    st.plotly_chart(_fig_liquidation(heat), use_container_width=True, config=CHART_CONFIG)
+    st.plotly_chart(_fig_liquidation(heat), width="stretch", config=CHART_CONFIG)
 
     tiers = " · ".join(f"{lev}× {share:.0%}" for lev, share in heat["tiers"])
     weighting = ("the rise in open interest each hour (OKX history), so only freshly opened "
@@ -821,7 +821,7 @@ def _section_order_book(data: LiquidityData):
 
     left, right = st.columns([3, 2], gap="large")
     with left:
-        st.plotly_chart(_fig_depth(dp), use_container_width=True, config=CHART_CONFIG)
+        st.plotly_chart(_fig_depth(dp), width="stretch", config=CHART_CONFIG)
     with right:
         _eyebrow_row("Imbalance by distance from mid", top=8)
         _md(styles.table(
@@ -1020,7 +1020,7 @@ def _position_inputs(price, atr1h):
         st.number_input("Stop · USD", min_value=1.0, step=10.0, format="%.1f", key="ps_stop")
     st.slider("Leverage", 1, 100, key="ps_lev")
     st.button(f"Reset to live price · stop {STOP_ATR_MULTIPLE:g}× ATR", on_click=_ps_reset,
-              args=(price, atr1h), use_container_width=True)
+              args=(price, atr1h), width="stretch")
 
 
 def _position_result_html(r: dict, side: str, ss) -> str:

@@ -59,3 +59,6 @@ debug_*.py
 .agents/
 .claude/
 skills-lock.json
+
+# Test runner cache
+.pytest_cache/

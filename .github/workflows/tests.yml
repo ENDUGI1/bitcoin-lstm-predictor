@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      # Installing the pinned set on Linux also proves the deploy can resolve it.
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Compile app modules
+        run: python -m py_compile app.py config.py styles.py market_intel.py intel_views.py
+
+      - name: Unit tests
+        run: pytest -q

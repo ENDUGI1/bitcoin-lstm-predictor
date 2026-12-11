@@ -22,8 +22,6 @@ borderColor              = "#1E2024"
 
 [server]
 headless              = true
-enableCORS            = false
-enableXsrfProtection  = false   # silence the boot warning; safe for local dev
 port                  = 8501
 
 [browser]

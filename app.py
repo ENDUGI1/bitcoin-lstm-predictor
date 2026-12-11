@@ -195,67 +195,6 @@ def calculate_accuracy_metrics(predictions_list):
     }
 
 
-def create_confidence_gauge(confidence, title="Confidence"):
-    """
-    Confidence gauge (Quiet Quant theme).
-    - Bar uses the single accent (clay) so it reads as a *signal*, not a separate color.
-    - Steps are desaturated direction tints (down / warning / up) — no neon red/green.
-    - Threshold marker removed: redundant with the bar value itself.
-    """
-    # Pick the active segment color so the bar always reads as the dominant tone
-    if confidence >= 70:
-        bar_color = TOKENS["up"]
-    elif confidence >= 55:
-        bar_color = TOKENS["warning"]
-    else:
-        bar_color = TOKENS["down"]
-
-    fig = go.Figure(go.Indicator(
-        mode="gauge+number",
-        value=confidence,
-        domain={'x': [0, 1], 'y': [0, 1]},
-        title={
-            'text': title,
-            'font': {'size': 12, 'color': TOKENS["text_muted"],
-                     'family': "Manrope, sans-serif"},
-        },
-        number={
-            'suffix': "%",
-            'font': {'size': 36, 'color': TOKENS["text_primary"],
-                     'family': "JetBrains Mono, monospace"},
-            'valueformat': '.0f',
-        },
-        gauge={
-            'axis': {
-                'range': [0, 100],
-                'tickwidth': 1,
-                'tickcolor': TOKENS["text_faint"],
-                'tickfont': {'family': 'JetBrains Mono, monospace', 'size': 10,
-                             'color': TOKENS["text_muted"]},
-                'tickvals': [0, 25, 50, 75, 100],
-            },
-            'bar': {'color': bar_color, 'thickness': 0.28},
-            'bgcolor': 'rgba(0,0,0,0)',
-            'borderwidth': 0,
-            'bordercolor': 'rgba(0,0,0,0)',
-            'steps': [
-                {'range': [0, 55],   'color': TOKENS["down_soft"]},
-                {'range': [55, 70],  'color': TOKENS["warning_soft"]},
-                {'range': [70, 100], 'color': TOKENS["up_soft"]},
-            ],
-        }
-    ))
-
-    fig.update_layout(
-        paper_bgcolor='rgba(0,0,0,0)',
-        plot_bgcolor='rgba(0,0,0,0)',
-        font={'color': TOKENS["text_primary"], 'family': "Manrope, sans-serif"},
-        height=220,
-        margin=dict(l=20, r=20, t=40, b=20),
-    )
-    return fig
-
-
 # ==================== ACTUAL PRICE UPDATE SYSTEM ====================
 def update_actual_prices(tracker_data, current_df):
     """
@@ -1001,122 +940,6 @@ def predict_next_price(df_model, model, scaler, sequence_length=config.SEQUENCE_
     logger.debug(f"Prediction complete: ${predicted_price:,.2f} (Confidence: {confidence:.1f}%)")
     return predicted_price, confidence, scenarios
 
-def predict_next_price_v2(df_model, model, scaler, sequence_length=config.SEQUENCE_LENGTH):
-    """
-    Predict using Model V2 (6 features)
-    CRITICAL: Proper inverse transform for 6-column scaler
-    Features: Close, RSI, MACD, Signal, ATR, Log Volume
-    """
-    logger.info(f"Starting LSTM V2 prediction with sequence length: {sequence_length}")
-    
-    if len(df_model) < sequence_length:
-        logger.error(f"Insufficient data for V2: {len(df_model)} rows (need {sequence_length})")
-        st.error(f" Data insufficient! Need {sequence_length} rows.")
-        return None, None, None
-    
-    # Take last 60 rows (6 features)
-    last_sequence = df_model.iloc[-sequence_length:].values
-    last_sequence_scaled = scaler.transform(last_sequence)
-    X_input = last_sequence_scaled.reshape(1, sequence_length, 6) # 6 features!
-    
-    logger.debug(f"V2 Input shape: {X_input.shape}")
-    prediction_scaled = model.predict(X_input, verbose=0)
-    
-    # CRITICAL: Inverse Transform for 6-column scaler
-    # Create dummy array with 6 columns
-    dummy_array = np.zeros((1, 6))
-    # Place predicted value in first column (Close price index)
-    dummy_array[:, 0] = prediction_scaled[0, 0]
-    # Inverse transform and extract Close price
-    predicted_price = scaler.inverse_transform(dummy_array)[:, 0][0]
-    
-    logger.info(f"V2 Raw prediction: ${predicted_price:,.2f}")
-    
-    # Confidence Calculation (V2 Enhanced - uses ATR!)
-    recent_prices = df_model['Close'].iloc[-10:].values
-    price_changes = np.diff(recent_prices)
-    volatility = np.std(price_changes)
-    trend_consistency = np.abs(np.sum(np.sign(price_changes))) / len(price_changes)
-    
-    # V2 ENHANCEMENT: Use ATR for more accurate volatility measurement
-    current_price = df_model['Close'].iloc[-1]
-    current_atr = df_model['ATR_14'].iloc[-1]
-    
-    # Normalize ATR relative to price (ATR as % of price)
-    atr_normalized = current_atr / current_price
-    atr_factor = min(atr_normalized * 100, 1.0) # Cap at 1.0
-    
-    # Calculate base factors
-    volatility_factor = min(volatility / np.mean(recent_prices) * 100, 1.0)
-    
-    # V2 Formula: Base + Trend Bonus - Volatility Penalty - ATR Penalty
-    confidence = (config.CONFIDENCE_BASE + 
-                  (trend_consistency * config.CONFIDENCE_TREND_WEIGHT) - 
-                  (volatility_factor * config.CONFIDENCE_VOLATILITY_WEIGHT) -
-                  (atr_factor * config.CONFIDENCE_ATR_WEIGHT)) # NEW: ATR penalty
-    
-    confidence = max(config.CONFIDENCE_MIN, min(config.CONFIDENCE_MAX, confidence))
-    
-    logger.info(f"V2 Confidence score: {confidence:.1f}% (volatility: {volatility:.2f}, trend: {trend_consistency:.2f}, ATR: {current_atr:.2f})")
-
-    
-    current_price = df_model['Close'].iloc[-1]
-    avg_move = np.mean(np.abs(price_changes))
-    
-    scenarios = {
-        'best': predicted_price + (avg_move * 1.5),
-        'worst': predicted_price - (avg_move * 1.5),
-        'likely': (predicted_price * 0.7) + (current_price * 0.3)
-    }
-    
-    logger.info(f"V2 Prediction complete: ${predicted_price:,.2f} (Confidence: {confidence:.1f}%)")
-    return predicted_price, confidence, scenarios
-
-
-# ==================== COMPARISON PREDICTION (V1 vs V2) ====================
-def run_comparison_prediction(df_v1, df_v2, sequence_length=config.SEQUENCE_LENGTH):
-    """
-    Run both V1 and V2 models simultaneously for comparison.
-    Returns predictions, confidences, and scenarios for both models.
-    """
-    logger.info("Running comparison prediction (V1 vs V2)")
-    
-    # Run V1 prediction
-    pred_v1, conf_v1, scen_v1 = predict_next_price(df_v1, model, scaler, sequence_length)
-    
-    # Run V2 prediction (if available)
-    if model_v2 is not None and scaler_v2 is not None:
-        pred_v2, conf_v2, scen_v2 = predict_next_price_v2(df_v2, model_v2, scaler_v2, sequence_length)
-    else:
-        logger.warning("V2 model not available, using V1 for both")
-        pred_v2, conf_v2, scen_v2 = pred_v1, conf_v1, scen_v1
-    
-    # Calculate differences
-    price_diff = pred_v2 - pred_v1 if pred_v1 and pred_v2 else 0
-    conf_diff = conf_v2 - conf_v1 if conf_v1 and conf_v2 else 0
-    
-    comparison_results = {
-        'v1': {
-            'price': pred_v1,
-            'confidence': conf_v1,
-            'scenarios': scen_v1
-        },
-        'v2': {
-            'price': pred_v2,
-            'confidence': conf_v2,
-            'scenarios': scen_v2
-        },
-        'difference': {
-            'price': price_diff,
-            'confidence': conf_diff,
-            'price_pct': (price_diff / pred_v1 * 100) if pred_v1 else 0
-        }
-    }
-    
-    logger.info(f"Comparison complete: V1=${pred_v1:,.2f}, V2=${pred_v2:,.2f}, Diff=${price_diff:,.2f}")
-    return comparison_results
-
-
 # ==================== VISUALISASI PATTERN 60 CANDLE ====================
 def create_pattern_chart(df_features, sequence_length=60):
     """
@@ -1434,7 +1257,7 @@ def main():
                 st.caption("Awaiting actual prices")
 
             # Reset button
-            if st.button("Reset tracker", use_container_width=True):
+            if st.button("Reset tracker", width="stretch"):
                 # Delete JSON file
                 if os.path.exists(TRACKER_FILE):
                     os.remove(TRACKER_FILE)
@@ -1451,7 +1274,7 @@ def main():
 
             # Manual Update Actual Prices Button
             st.write("---")
-            if st.button("Update actual prices", use_container_width=True, help="Manually update all predictions with current price for testing"):
+            if st.button("Update actual prices", width="stretch", help="Manually update all predictions with current price for testing"):
                 st.session_state['trigger_manual_update'] = True
                 st.rerun()
 
@@ -1488,7 +1311,7 @@ def main():
                 if pred_data:
                     import pandas as pd
                     df_hist = pd.DataFrame(pred_data)
-                    st.dataframe(df_hist, use_container_width=True, hide_index=True)
+                    st.dataframe(df_hist, width="stretch", hide_index=True)
                     
                     # Highlight outliers
                     errors = [float(d['Error'].replace('$','').replace(',','')) for d in pred_data]
@@ -1524,7 +1347,7 @@ def main():
                 )
             
             # Run backtest button
-            if st.button("Run backtest", use_container_width=True):
+            if st.button("Run backtest", width="stretch"):
                 if start_date >= end_date:
                     st.error("Start date must be before end date.")
                 else:
@@ -1547,7 +1370,7 @@ def main():
                             st.error("No results generated.")
 
         # Force Refresh Button
-        if st.button("Force refresh data", use_container_width=True):
+        if st.button("Force refresh data", width="stretch"):
             st.cache_data.clear()
             st.success("Cache cleared. Reloading fresh data…")
             st.rerun()
@@ -1573,7 +1396,7 @@ def main():
             )
 
             # Test Connection Button
-            if st.button("Test connection", use_container_width=True):
+            if st.button("Test connection", width="stretch"):
                 if bot_token and chat_id:
                     test_msg = f"""
 <b>Connection test successful</b>
@@ -1842,7 +1665,7 @@ You will receive alerts here.
         "Overlays", CHART_OVERLAYS, selection_mode="multi",
         default=["EMA 21", "EMA 55"], key="chart_overlays", label_visibility="collapsed",
     ) or []
-    st.plotly_chart(create_main_chart(df_raw, df_full, overlays), use_container_width=True,
+    st.plotly_chart(create_main_chart(df_raw, df_full, overlays), width="stretch",
                     config={"displayModeBar": False})
 
     # TradingView Interactive Chart — LAZY MOUNT.
@@ -1895,7 +1718,7 @@ You will receive alerts here.
     # Prediction CTA — primary button on the left, terse caption on the right
     cta_col, cta_hint = st.columns([1, 3], gap="medium")
     with cta_col:
-        run_prediction = st.button("Run prediction", use_container_width=True, type="primary")
+        run_prediction = st.button("Run prediction", width="stretch", type="primary")
     with cta_hint:
         st.markdown(
             f'<div style="padding-top:9px; font-family:var(--qq-font-mono); font-size:12px; '
@@ -2107,7 +1930,7 @@ Disclaimer: For reference only, not financial advice.
             '</div>',
             unsafe_allow_html=True,
         )
-        st.plotly_chart(create_pattern_chart(df_model), use_container_width=True,
+        st.plotly_chart(create_pattern_chart(df_model), width="stretch",
                         config={"displayModeBar": False})
 
     # ===== ACCURACY TREND =====
@@ -2124,7 +1947,7 @@ Disclaimer: For reference only, not financial advice.
 
         trend_chart = create_accuracy_trend_chart(tracker_for_trend)
         if trend_chart:
-            st.plotly_chart(trend_chart, use_container_width=True,
+            st.plotly_chart(trend_chart, width="stretch",
                             config={"displayModeBar": False})
         else:
             # Elegant empty state

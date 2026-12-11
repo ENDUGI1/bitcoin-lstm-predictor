@@ -325,11 +325,16 @@ def ema(s: pd.Series, n: int) -> pd.Series:
 
 
 def rsi(close: pd.Series, n: int = 14) -> pd.Series:
-    """Wilder's RSI — same formula as the forecast model's feature."""
+    """Wilder's RSI (EWM smoothing, alpha = 1/n).
+
+    Converges to the forecast model's RSI feature after the warm-up bars; that
+    one seeds with an SMA, this one doesn't. Only gains → loss is 0, rs is inf
+    and RSI is 100. No movement at all → 0/0 → neutral 50.
+    """
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
+    rs = gain / loss
     return (100 - 100 / (1 + rs)).fillna(50)
 
 
