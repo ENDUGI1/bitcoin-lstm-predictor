@@ -3,7 +3,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import tensorflow as tf
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import joblib
 import base64
 import streamlit.components.v1 as components
@@ -940,56 +940,6 @@ def predict_next_price(df_model, model, scaler, sequence_length=config.SEQUENCE_
     logger.debug(f"Prediction complete: ${predicted_price:,.2f} (Confidence: {confidence:.1f}%)")
     return predicted_price, confidence, scenarios
 
-# ==================== VISUALISASI PATTERN 60 CANDLE ====================
-def create_pattern_chart(df_features, sequence_length=60):
-    """
-    Visualisasi 60 candle terakhir yang digunakan model untuk prediksi.
-    Menampilkan pola yang "dilihat" oleh LSTM.
-    """
-    # The 60 candles the model "sees" before predicting the next bar.
-    pattern_data = df_features.iloc[-sequence_length:].copy()
-    x_idx = list(range(len(pattern_data)))
-
-    fig = go.Figure()
-
-    # 1. Main line — muted secondary text color, thin. The data tells the story.
-    fig.add_trace(go.Scatter(
-        x=x_idx, y=pattern_data['Close'],
-        mode='lines',
-        name='Close price',
-        line=dict(color=TOKENS["text_secondary"], width=1.6),
-        hovertemplate='Candle %{x} · <b>$%{y:,.2f}</b><extra></extra>',
-    ))
-
-    # 2. Highlight last 10 — accent (clay). The "recent" zone that drives the forecast.
-    last_10_x = list(range(len(pattern_data) - 10, len(pattern_data)))
-    fig.add_trace(go.Scatter(
-        x=last_10_x, y=pattern_data['Close'].iloc[-10:],
-        mode='lines',
-        name='Most recent 10 candles',
-        line=dict(color=TOKENS["accent"], width=2.2),
-        hovertemplate='Candle %{x} · <b>$%{y:,.2f}</b><extra></extra>',
-    ))
-
-    # 3. Single marker on the current (latest) candle so the "now" point is clear.
-    fig.add_trace(go.Scatter(
-        x=[x_idx[-1]], y=[pattern_data['Close'].iloc[-1]],
-        mode='markers',
-        marker=dict(size=8, color=TOKENS["accent"],
-                    line=dict(color=TOKENS["surface_base"], width=2)),
-        showlegend=False, hoverinfo='skip',
-    ))
-
-    fig.update_layout(
-        **PLOTLY_THEME,
-        height=420,
-        xaxis_title="Candle index  ·  0 = oldest, 59 = current",
-        yaxis_title="Price (USD)",
-    )
-    fig.update_xaxes(**PLOTLY_AXIS)
-    fig.update_yaxes(**PLOTLY_AXIS, tickprefix="$")
-    return fig
-
 # ==================== VISUALISASI CHART UTAMA ====================
 def _add_price_overlays(fig, df, overlays, n_last=100):
     """Overlay trend/volatility studies on the price panel.
@@ -1142,6 +1092,13 @@ def _keep_view_selected():
         st.session_state["qq_view"] = st.session_state.get("qq_view_last", "Forecast")
 
 
+def _copyright_years() -> str:
+    """'2025' during the first year, '2025–2026' afterwards, so it never goes stale."""
+    now = datetime.now(timezone.utc).year
+    start = config.COPYRIGHT_START_YEAR
+    return str(start) if now <= start else f"{start}–{now}"
+
+
 def render_footer():
     """Shared footer for every view."""
     st.markdown(f"""
@@ -1167,9 +1124,8 @@ def render_footer():
                                 font-weight:600; color:var(--qq-text-primary);">
                         {config.AUTHOR_NAME}
                     </div>
-                    <div style="font-family:var(--qq-font-mono); font-size:12px;
-                                color:var(--qq-text-muted); margin-top:4px;">
-                        {config.AUTHOR_NIM} · {config.AUTHOR_PROGRAM}
+                    <div style="font-family:var(--qq-font-mono); font-size:12px; margin-top:4px;">
+                        <a href="{config.REPO_URL}" target="_blank" rel="noopener">Source on GitHub ↗</a>
                     </div>
                 </div>
                 <div>
@@ -1187,8 +1143,8 @@ def render_footer():
                         display:flex; justify-content:space-between; flex-wrap:wrap; gap:12px;
                         font-family:var(--qq-font-mono); font-size:11px;
                         color:var(--qq-text-faint); letter-spacing:0.04em;">
-                <span>© {config.COPYRIGHT_YEAR} · {config.AUTHOR_NAME}</span>
-                <span>Skripsi · {config.AUTHOR_PROGRAM}</span>
+                <span>© {_copyright_years()} · {config.AUTHOR_NAME}</span>
+                <span>Educational use · not financial advice</span>
             </div>
         </div>
     """, unsafe_allow_html=True)
@@ -1454,13 +1410,8 @@ You will receive alerts here.
                             font-weight:600; color:var(--qq-text-primary);">
                     {config.AUTHOR_NAME}
                 </div>
-                <div style="font-family:var(--qq-font-mono); font-size:11.5px;
-                            color:var(--qq-text-muted);">
-                    {config.AUTHOR_NIM} · {config.AUTHOR_PROGRAM}
-                </div>
-                <div style="font-family:var(--qq-font-mono); font-size:11px;
-                            color:var(--qq-text-faint); margin-top:4px;">
-                    Skripsi · {config.COPYRIGHT_YEAR}
+                <div style="font-family:var(--qq-font-mono); font-size:11.5px; margin-top:2px;">
+                    <a href="{config.REPO_URL}" target="_blank" rel="noopener">Source on GitHub ↗</a>
                 </div>
             </div>
         """, unsafe_allow_html=True)
@@ -1915,23 +1866,6 @@ Disclaimer: For reference only, not financial advice.
             </div>
         """, unsafe_allow_html=True)
 
-        # ----- SEQUENCE INPUT (60-candle pattern) -----
-        st.markdown(
-            styles.section_header("Sequence input",
-                                  "LAST 60 CANDLES · MODEL'S RECEPTIVE FIELD"),
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            '<div style="margin-top:-12px; margin-bottom:18px; color:var(--qq-text-muted); '
-            'font-size:13px; line-height:1.55; max-width:70ch;">'
-            'The 60 most recent 15-minute candles the LSTM sees before producing its '
-            'forecast. The accent-coloured tail (last 10) carries the most weight in the '
-            'sequence representation.'
-            '</div>',
-            unsafe_allow_html=True,
-        )
-        st.plotly_chart(create_pattern_chart(df_model), width="stretch",
-                        config={"displayModeBar": False})
 
     # ===== ACCURACY TREND =====
     if 'performance_tracker' in st.session_state:

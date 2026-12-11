@@ -1,6 +1,6 @@
 # ==================== CONFIGURATION FILE ====================
 # Bitcoin LSTM Prediction Dashboard
-# Author: Ahmad Nur Fauzan (2209106057)
+# Author: Ahmad Nur Fauzan
 # ============================================================
 
 # ==================== MODEL PARAMETERS ====================
@@ -121,8 +121,7 @@ ALERT_COOLDOWN_SECONDS = 300  # 5 minutes cooldown between same alert type
 # ==================== APP METADATA ====================
 # Application Information
 APP_TITLE = "BTC LSTM Predictor (RSI & MACD)"
-APP_SUBTITLE = "Rancang Bangun Dashboard Prediksi Harga Bitcoin Intraday Menggunakan LSTM Berbasis RSI & MACD"
+APP_SUBTITLE = "LSTM forecast, market regime, liquidity and risk tools for Bitcoin, in one dashboard."
 AUTHOR_NAME = "Ahmad Nur Fauzan"
-AUTHOR_NIM = "2209106057"
-AUTHOR_PROGRAM = "Informatika"
-COPYRIGHT_YEAR = "2025"
+REPO_URL = "https://github.com/ENDUGI1/bitcoin-lstm-predictor"
+COPYRIGHT_START_YEAR = 2025
