@@ -1,6 +1,6 @@
 """Run the scheduled forecast job once. GitHub Actions calls this every 15 minutes.
 
-    python scripts/run_forecast_job.py             # log, score, alert on high-conviction calls
+    python scripts/run_forecast_job.py             # every timeframe: log, score, alert
     python scripts/run_forecast_job.py --brief     # ... and send the daily Telegram brief
     python scripts/run_forecast_job.py --dry-run   # local JSON store; print messages, send nothing
 
@@ -8,13 +8,15 @@ Environment (GitHub Actions secrets):
     SUPABASE_URL, SUPABASE_KEY            required, except with --dry-run
     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  optional; without them nothing is sent
 
-Exits 1 when no forecast could be made or logged, so the failed run shows in
-GitHub. Notification problems are reported as warnings and don't fail the run.
+Exits 1 when any timeframe couldn't be forecast or logged, so the failed run
+shows in GitHub; the other timeframes are still logged. Notification problems
+are reported as warnings and don't fail the run.
 """
 import argparse
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -28,6 +30,7 @@ import forecast_job  # noqa: E402
 import forecaster as fc  # noqa: E402
 import macro  # noqa: E402
 import telegram_client  # noqa: E402
+import timeframes  # noqa: E402
 import track_record as tr  # noqa: E402
 
 
@@ -61,10 +64,19 @@ def make_notifier(dry_run: bool, session: requests.Session) -> forecast_job.Noti
     return lambda text: telegram_client.send_message(token, chat, text, session=session)
 
 
+def make_lanes(session: requests.Session) -> list[forecast_job.Lane]:
+    """One lane per timeframe, shortest candle first."""
+    def klines(interval: str):
+        return lambda: fc.recent_klines(config.BINANCE_BASE_URL, config.BINANCE_SYMBOL,
+                                        config.BINANCE_LIMIT, interval=interval, session=session)
+
+    return [forecast_job.Lane(tf.key, fc.Forecaster.load(os.path.join(ROOT, tf.artifact)),
+                              tf.version, klines(tf.key))
+            for tf in sorted(timeframes.TIMEFRAMES, key=lambda t: t.minutes)]
+
+
 def make_sources(session: requests.Session) -> forecast_job.Sources:
     return forecast_job.Sources(
-        klines=lambda: fc.recent_klines(config.BINANCE_BASE_URL, config.BINANCE_SYMBOL,
-                                        config.BINANCE_LIMIT, session=session),
         closes=lambda targets: tr.binance_closes(targets, config.BINANCE_BASE_URL,
                                                  config.BINANCE_SYMBOL, session=session),
         calendar=macro.fetch_calendar,
@@ -83,11 +95,10 @@ def main(argv=None) -> int:
 
     session = http_session()
     store = make_store(args.dry_run, session)
-    model = fc.Forecaster.load(os.path.join(ROOT, config.FORECASTER_PATH))
     try:
         report = forecast_job.run(
-            model, store, make_sources(session), make_notifier(args.dry_run, session),
-            config.FORECASTER_VERSION, brief=args.brief, window=config.TRACK_RECORD_WINDOW,
+            make_lanes(session), store, make_sources(session), make_notifier(args.dry_run, session),
+            datetime.now(timezone.utc), brief=args.brief, window=config.TRACK_RECORD_WINDOW,
             app_url=config.APP_URL)
     except Exception as e:
         print(f"::error::Forecast job failed: {type(e).__name__}: {e}")
@@ -95,7 +106,7 @@ def main(argv=None) -> int:
     print(report.summary())
     for problem in report.problems:
         print(f"::warning::{problem}")
-    return 0
+    return 1 if report.failed else 0
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ _LEAN_PILL = {
 
 DISCLAIMER = (
     "<strong style=\"color:var(--qq-text-primary);\">Not financial advice.</strong> "
-    "An edge of a few points over a coin flip on 15-minute moves is small, can vanish when the "
+    "An edge of a few points over a coin flip on short-term moves is small, can vanish when the "
     "market changes, and is smaller than typical trading costs. The model only sees price, "
     "volatility and Binance order flow, so it is blind to news and macro events. Treat it as "
     "one input, not as a signal to trade on."
@@ -45,7 +45,7 @@ def _strong(text: str) -> str:
 # ---------- The forecast ----------
 
 def _probability_card(f: fc.Forecast, log_html: str) -> str:
-    base_close = f.base_time + fc.CANDLE
+    base_close = f.base_time + f.candle
     return (
         '<div class="qq-card-primary" style="height:100%;">'
         f'<div class="qq-eyebrow">CHANCE OF A HIGHER CLOSE · {_clock(f.target_time)}</div>'
@@ -70,7 +70,7 @@ def _range_card(f: fc.Forecast, live_price: float) -> str:
         _scenario("qq-mark-band", "90th percentile", f.high),
         _scenario("qq-mark-median", "Median", f.median),
         _scenario("qq-mark-band", "10th percentile", f.low),
-        _scenario("qq-mark-base", f"From · {_clock(f.base_time + fc.CANDLE)}", f.base_price),
+        _scenario("qq-mark-base", f"From · {_clock(f.base_time + f.candle)}", f.base_price),
         _scenario("qq-mark-live", "Live now", live_price),
     ])
     return (
@@ -87,7 +87,7 @@ def _reading(f: fc.Forecast, lean_stats: dict | None) -> str:
     chance = max(f.p_up, 1 - f.p_up)
     opening = (f"The model gives the {_clock(f.target_time)} close a {_strong(f'{chance:.1%}')} "
                f"chance of finishing {side} than ${f.base_price:,.2f}, the "
-               f"{_clock(f.base_time + fc.CANDLE)} close. ")
+               f"{_clock(f.base_time + f.candle)} close. ")
     if f.lean is None:
         view = (f"That is inside the coin-flip zone (50% ± {f.lean_threshold:.1%}): in testing, "
                 f"calls this close to 50% carried no usable edge, so read it as "
@@ -171,7 +171,7 @@ def render_model_card(model: fc.Forecaster, now: datetime, stale_after_days: int
         f"Typical range width {s['interval_width_pct']:.2f}% of the price"))
     cards.append(styles.kpi_card(
         "MEDIAN VS NO-CHANGE", f"{s['mae_skill']:+.2%}", styles.pill("Error removed"),
-        "Near zero is expected: a 15-minute close is close to a random walk, so the value "
+        f"Near zero is expected: a {fc.interval_key(model.candle)} close is close to a random walk, so the value "
         "is in the probability and the range, not a point price"))
     _md(styles.kpi_grid(cards, columns=len(cards)))
 
@@ -182,13 +182,13 @@ def render_model_card(model: fc.Forecaster, now: datetime, stale_after_days: int
     age_days = (now - trained).days
     if age_days > stale_after_days:
         _md(styles.callout(
-            f"<strong>Trained {age_days} days ago.</strong> Patterns in 15-minute returns fade, "
+            f"<strong>Trained {age_days} days ago.</strong> Patterns in short-horizon returns fade, "
             f"so the scores above may no longer hold. Retrain with "
-            f"<code>python scripts/train_forecaster.py</code>.", "warning"))
+            f"<code>python scripts/train_forecaster.py --timeframe {fc.interval_key(model.candle)}</code>.",
+            "warning"))
     _md(styles.note(
         f"Gradient-boosted trees read {len(model.features)} features from finished candles: "
-        "returns over 15 minutes "
-        "to a day, volatility, candle range and body, RSI, MACD, distance from EMAs, time of day, "
+        f"returns over 1 to 96 candles ({fc.interval_key(model.candle)} each), volatility, candle range and body, RSI, MACD, distance from EMAs, time of day, "
         "and Binance order flow (the share of volume bought by takers, trade counts). One model "
         "gives the chance of a higher close, three more give the 10th, 50th and 90th percentile "
         "of the return. Each test window is scored by a model trained only on data before it, "

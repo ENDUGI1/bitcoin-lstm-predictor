@@ -384,11 +384,11 @@ def render_macro():
     _section_fomc_btc(*slow["reactions"])
 
 
-def render_event_risk(now: datetime | None = None) -> None:
-    """Warn next to the forecast when a high-impact US release is close by."""
+def render_event_risk(now: datetime | None = None, ahead: timedelta = timedelta(hours=1)) -> None:
+    """Warn next to the forecast when a high-impact US release falls before its target close."""
     now = now or datetime.now(timezone.utc)
     events, _ = mi.safe(load_calendar)
-    near = mc.events_near(events or [], now)
+    near = mc.events_near(events or [], now, after=ahead)
     if not near:
         return
     by_time: dict[datetime, list[str]] = {}
@@ -400,5 +400,5 @@ def render_event_risk(now: datetime | None = None) -> None:
         when.append(f"US {', '.join(titles)} at {t:%H:%M} UTC ({rel})")
     _md(styles.callout(
         f"<strong>Event risk.</strong> {'; '.join(when)}. Scheduled releases can move BTC well "
-        f"beyond its usual 15-minute range, and the model only sees price, volatility and order flow.",
+        f"beyond its usual range, and the model only sees price, volatility and order flow.",
         "warning"))

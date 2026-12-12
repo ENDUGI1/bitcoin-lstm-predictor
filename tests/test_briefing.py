@@ -12,9 +12,12 @@ NOW = datetime(2026, 12, 12, 0, 3, tzinfo=timezone.utc)
 BASE = datetime(2026, 12, 11, 23, 45, tzinfo=timezone.utc)        # last finished candle opened here
 
 
-def forecast(p_up=0.42, threshold=0.05):
-    return Forecast(base_time=BASE, target_time=BASE + timedelta(minutes=30), base_price=47_424.93,
-                    p_up=p_up, low=47_300.0, median=47_420.0, high=47_560.0, lean_threshold=threshold)
+def forecast(p_up=0.42, threshold=0.05, minutes=15):
+    candle = timedelta(minutes=minutes)
+    base = BASE - candle + timedelta(minutes=15)          # last finished candle of that size
+    return Forecast(base_time=base, target_time=base + 2 * candle, base_price=47_424.93,
+                    p_up=p_up, low=47_300.0, median=47_420.0, high=47_560.0, lean_threshold=threshold,
+                    candle=candle)
 
 
 def stats(n=58, hits=31, majority=0.517, range_n=58, range_hits=47, lean_n=12, lean_hits=7):
@@ -23,10 +26,15 @@ def stats(n=58, hits=31, majority=0.517, range_n=58, range_hits=47, lean_n=12, l
                       range_n=range_n, range_hits=range_hits, lean_n=lean_n, lean_hits=lean_hits)
 
 
+def rows(last_day=stats(), overall=stats(n=412, hits=218)):
+    return [briefing.TimeframeBrief(forecast(), last_day, overall),
+            briefing.TimeframeBrief(forecast(p_up=0.57, minutes=60), stats(n=24, hits=14), None),
+            briefing.TimeframeBrief(forecast(p_up=0.5, minutes=240), None, None)]
+
+
 def brief(**overrides):
-    fields = dict(now=NOW, forecast=forecast(), change_24h=-0.0123, last_day=stats(),
-                  overall=stats(n=412, hits=218), events=[], next_fomc=None,
-                  app_url="https://example.streamlit.app/")
+    fields = dict(now=NOW, price=47_424.93, change_24h=-0.0123, timeframes=rows(), events=[],
+                  next_fomc=None, app_url="https://example.streamlit.app/")
     return briefing.DailyBrief(**{**fields, **overrides})
 
 
@@ -43,6 +51,11 @@ def test_alert_states_the_called_side_and_its_chance():
     assert text.endswith(briefing.DISCLAIMER)
 
 
+def test_alert_names_the_timeframe():
+    assert briefing.forecast_alert(forecast(p_up=0.6, minutes=240)).startswith(
+        "<b>BTC 4H · 04:00 UTC close</b>")
+
+
 def test_alert_without_a_lean_quotes_the_chance_of_a_higher_close():
     text = briefing.forecast_alert(forecast(p_up=0.49))
 
@@ -52,20 +65,25 @@ def test_alert_without_a_lean_quotes_the_chance_of_a_higher_close():
 
 # ---------- daily brief ----------
 
-def test_brief_reports_price_forecast_and_record():
+def test_brief_reports_every_timeframe():
     text = briefing.daily_brief(brief())
 
     assert text.startswith("<b>BTC daily brief · Sat 12 Dec 2026</b>")
     assert "<b>Price</b> $47,425 · -1.23% in 24h" in text
-    assert "58.0% chance lower · leans lower" in text
-    assert "31 of 58 calls right (53.4%) · base rate 51.7%" in text
-    assert "High-conviction: 7 of 12 right" in text
-    assert "80% range held 47 of 58 (81%)" in text
-    assert "<b>Overall</b> 52.9% over 412 calls, not yet distinguishable from the base rate" in text
+    assert "15m · 00:15 UTC  58.0% lower · leans lower" in text
+    assert "1h · 01:00 UTC  57.0% higher · leans higher" in text
+    assert "4h · 04:00 UTC  50.0% higher · no lean · coin-flip zone" in text
+    assert ("15m  31/58 right (53.4%) · base 51.7% · high-conviction 7/12 · range held 81%"
+            in text)
+    assert "4h  nothing scored" in text
+    assert "15m  52.9% over 412 calls, not yet distinguishable from the base rate" in text
+    assert "Check the scheduled job" not in text
 
 
 def test_brief_flags_a_day_without_scored_forecasts():
-    text = briefing.daily_brief(brief(last_day=None, overall=None, change_24h=None))
+    quiet = [briefing.TimeframeBrief(forecast(), None, None)]
+
+    text = briefing.daily_brief(brief(timeframes=quiet, change_24h=None))
 
     assert "No forecasts were scored in the last 24 hours" in text
     assert "<b>Overall</b>" not in text

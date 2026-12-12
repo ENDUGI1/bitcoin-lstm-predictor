@@ -1,8 +1,8 @@
 """The forecaster's track record: where forecasts are stored, how they are verified,
 and what the record honestly says about the model.
 
-A forecast targets one 15-minute close: the close of the candle that was still
-forming when the forecast was made. It is verified against that candle's real
+A forecast targets one close: the close of the candle (15m, 1h or 4h) that was
+still forming when the forecast was made. It is verified against that candle's real
 close once the candle has finished, never against whatever the price happens
 to be when somebody next opens the page.
 
@@ -53,7 +53,7 @@ def to_utc(ts) -> datetime:
 
 @dataclass(frozen=True)
 class Prediction:
-    """One forecast of one 15-minute close, plus its outcome once known."""
+    """One forecast of one candle close, plus its outcome once known."""
 
     model_version: str
     target_time: datetime            # UTC time of the close being forecast
@@ -299,6 +299,9 @@ CloseFetcher = Callable[[Sequence[datetime]], "dict[datetime, float]"]
 def binance_closes(targets: Sequence[datetime], base_url: str, symbol: str = "BTCUSDT",
                    now: datetime | None = None, session=None) -> dict[datetime, float]:
     """Real close for each target time, read from the 15-minute candle ending there.
+
+    That is also the close of a 1h or 4h candle ending at the same time (same
+    last trade), so one lookup scores every timeframe.
 
     Only finished candles count. A candle still forming has a moving "close",
     so its target stays pending until the next check. One request covers up

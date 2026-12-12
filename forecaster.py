@@ -1,4 +1,4 @@
-"""Probabilistic 15-minute BTC forecaster.
+"""Probabilistic BTC forecaster for one candle size (15m, 1h, 4h; see ``timeframes``).
 
 Gradient-boosted trees (scikit-learn) over price, volatility and Binance
 order-flow features. Instead of a point price, the forecaster predicts the
@@ -29,13 +29,14 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-CANDLE = timedelta(minutes=15)
+CANDLE = timedelta(minutes=15)       # default candle; each Forecaster carries its own
 REQUIRED_COLUMNS = ("Open", "High", "Low", "Close", "Volume", "Trades", "TakerBuyBase")
 WARMUP_ROWS = 300                    # EMA-200 and 96-candle windows need this much history
 QUANTILES = (0.1, 0.5, 0.9)
-# Heavily regularised: the signal in 15-minute returns is faint, so small,
-# well-populated leaves generalise better. Chosen on the two older
-# walk-forward folds; the newest fold was only used as a final check.
+# Heavily regularised: the signal in short-horizon returns is faint, so small,
+# well-populated leaves generalise better. Chosen on the two older 15-minute
+# walk-forward folds; the newest fold was only used as a final check. Longer
+# timeframes have fewer candles and override min_samples_leaf (see timeframes).
 HYPERPARAMS = dict(max_iter=250, learning_rate=0.03, max_leaf_nodes=15,
                    min_samples_leaf=1500, l2_regularization=5.0, random_state=7)
 LEAN_SHARE = 0.2                     # only the most confident fifth of calls counts as a lean
@@ -95,11 +96,29 @@ def next_log_return(df: pd.DataFrame) -> pd.Series:
     return np.log(df["Close"].shift(-1) / df["Close"])
 
 
-def finished_candles(df: pd.DataFrame, now: datetime) -> pd.DataFrame:
-    """Drop a still-forming last candle (open time + 15 min still in the future)."""
+def interval_delta(interval: str) -> timedelta:
+    """Binance interval string ("15m", "1h", "4h", "1d") as a duration."""
+    units = {"m": 1, "h": 60, "d": 1440}
+    try:
+        return timedelta(minutes=int(interval[:-1]) * units[interval[-1]])
+    except (KeyError, ValueError):
+        raise ValueError(f"unsupported interval {interval!r}") from None
+
+
+def interval_key(candle: timedelta) -> str:
+    """Inverse of ``interval_delta``: timedelta(hours=4) → "4h"."""
+    minutes = int(candle.total_seconds() // 60)
+    for unit, size in (("d", 1440), ("h", 60)):
+        if minutes % size == 0:
+            return f"{minutes // size}{unit}"
+    return f"{minutes}m"
+
+
+def finished_candles(df: pd.DataFrame, now: datetime, candle: timedelta = CANDLE) -> pd.DataFrame:
+    """Drop a still-forming last candle (open time + candle length still in the future)."""
     now_ts = pd.Timestamp(now).tz_convert("UTC") if pd.Timestamp(now).tzinfo else pd.Timestamp(now, tz="UTC")
     idx = df.index.tz_localize("UTC") if df.index.tz is None else df.index.tz_convert("UTC")
-    return df[(idx + CANDLE) <= now_ts]
+    return df[(idx + candle) <= now_ts]
 
 
 # ==============================================================================
@@ -118,6 +137,7 @@ class Forecast:
     median: float
     high: float                      # 90th percentile close
     lean_threshold: float            # |p_up − 0.5| needed for a call to count as a lean
+    candle: timedelta = CANDLE       # candle size of the model that made it
 
     @property
     def predicted_up(self) -> bool:
@@ -139,6 +159,7 @@ class Forecaster:
     quantile_models: dict[float, object]
     trained_until: str
     meta: dict = field(default_factory=dict)
+    candle: timedelta = CANDLE
 
     @property
     def lean_threshold(self) -> float:
@@ -160,7 +181,7 @@ class Forecaster:
     def predict(self, df: pd.DataFrame, now: datetime | None = None) -> Forecast:
         """Forecast the close of the candle after the last finished one."""
         now = now or datetime.now(timezone.utc)
-        done = finished_candles(df, now)
+        done = finished_candles(df, now, self.candle)
         if len(done) < WARMUP_ROWS:
             raise ValueError(f"need {WARMUP_ROWS} finished candles, got {len(done)}")
         row = self.predict_frame(build_features(done).iloc[[-1]]).iloc[0]
@@ -168,10 +189,10 @@ class Forecaster:
         base_time = (base_time.tz_localize("UTC") if base_time.tzinfo is None
                      else base_time.tz_convert("UTC")).to_pydatetime()
         base = float(done["Close"].iloc[-1])
-        return Forecast(base_time=base_time, target_time=base_time + 2 * CANDLE, base_price=base,
+        return Forecast(base_time=base_time, target_time=base_time + 2 * self.candle, base_price=base,
                         p_up=float(row["p_up"]), low=base * math.exp(row["q10"]),
                         median=base * math.exp(row["q50"]), high=base * math.exp(row["q90"]),
-                        lean_threshold=self.lean_threshold)
+                        lean_threshold=self.lean_threshold, candle=self.candle)
 
     # ----- persistence -----
 
@@ -182,6 +203,7 @@ class Forecaster:
             "format": ARTIFACT_FORMAT, "version": self.version, "features": list(self.features),
             "classifier": self.classifier, "quantile_models": self.quantile_models,
             "trained_until": self.trained_until, "meta": self.meta,
+            "candle_minutes": int(self.candle.total_seconds() // 60),
             "sklearn_version": sklearn.__version__,
         }, path, compress=3)
 
@@ -193,7 +215,8 @@ class Forecaster:
             raise ValueError(f"unsupported forecaster artifact format {blob.get('format')}")
         return cls(version=blob["version"], features=tuple(blob["features"]),
                    classifier=blob["classifier"], quantile_models=blob["quantile_models"],
-                   trained_until=blob["trained_until"], meta=blob.get("meta", {}))
+                   trained_until=blob["trained_until"], meta=blob.get("meta", {}),
+                   candle=timedelta(minutes=blob.get("candle_minutes", 15)))
 
 
 def _training_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -201,19 +224,22 @@ def _training_frame(df: pd.DataFrame) -> pd.DataFrame:
     return feats.assign(y=next_log_return(df)).iloc[WARMUP_ROWS:].dropna(subset=["y"])
 
 
-def train(df: pd.DataFrame, version: str, meta: dict | None = None) -> Forecaster:
+def train(df: pd.DataFrame, version: str, meta: dict | None = None, candle: timedelta = CANDLE,
+          hyperparams: dict | None = None) -> Forecaster:
     """Fit the direction classifier and the three return quantiles on finished candles."""
     from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
+    params = hyperparams or HYPERPARAMS
     data = _training_frame(df)
     cols = [c for c in data.columns if c != "y"]
     X, y = data[cols], data["y"]
-    classifier = HistGradientBoostingClassifier(**HYPERPARAMS).fit(X, y > 0)
-    quantile_models = {q: HistGradientBoostingRegressor(loss="quantile", quantile=q, **HYPERPARAMS).fit(X, y)
+    classifier = HistGradientBoostingClassifier(**params).fit(X, y > 0)
+    quantile_models = {q: HistGradientBoostingRegressor(loss="quantile", quantile=q, **params).fit(X, y)
                        for q in QUANTILES}
     return Forecaster(version=version, features=tuple(cols), classifier=classifier,
                       quantile_models=quantile_models,
-                      trained_until=pd.Timestamp(data.index[-1]).isoformat(), meta=meta or {})
+                      trained_until=pd.Timestamp(data.index[-1]).isoformat(), meta=meta or {},
+                      candle=candle)
 
 
 # ==============================================================================
@@ -258,8 +284,8 @@ def score(pred: pd.DataFrame, y: pd.Series, top_share: float = LEAN_SHARE) -> di
     }
 
 
-def walk_forward(df: pd.DataFrame, folds: int = 3,
-                 fold_days: int = 30) -> tuple[list[dict], pd.DataFrame]:
+def walk_forward(df: pd.DataFrame, folds: int = 3, fold_days: int = 30, candle: timedelta = CANDLE,
+                 hyperparams: dict | None = None) -> tuple[list[dict], pd.DataFrame]:
     """Train on everything before each fold and score the fold, oldest first.
 
     Returns the per-fold scores and every out-of-sample prediction (with the
@@ -271,7 +297,8 @@ def walk_forward(df: pd.DataFrame, folds: int = 3,
     for k in range(folds, 0, -1):
         start = end - timedelta(days=fold_days * k)
         stop = end - timedelta(days=fold_days * (k - 1))
-        model = train(df.loc[: start - 2 * CANDLE], version="walk-forward")
+        model = train(df.loc[: start - 2 * candle], version="walk-forward", candle=candle,
+                      hyperparams=hyperparams)
         test = data[(data.index > start) & (data.index <= stop)]
         pred = model.predict_frame(test).assign(y=test["y"])
         res = score(pred, test["y"])
@@ -319,26 +346,27 @@ def lean_calibration(oos: pd.DataFrame, share: float = LEAN_SHARE) -> dict:
 # DATA (training only; the app fetches its own live candles)
 # ==============================================================================
 
-def download_klines(base_url: str, start: datetime, symbol: str = "BTCUSDT",
+def download_klines(base_url: str, start: datetime, symbol: str = "BTCUSDT", interval: str = "15m",
                     session=None, pause: float = 0.05) -> pd.DataFrame:
-    """Finished 15-minute candles from ``start`` until now, with order-flow columns."""
+    """Finished candles of one interval from ``start`` until now, with order-flow columns."""
     http = session or requests
+    step_ms = int(interval_delta(interval).total_seconds() * 1000)
     rows, cursor = [], int(start.timestamp() * 1000)
     now_ms = int(time.time() * 1000)
     while cursor < now_ms:
         r = http.get(f"{base_url}/api/v3/klines", timeout=15, params={
-            "symbol": symbol, "interval": "15m", "startTime": cursor, "limit": 1000})
+            "symbol": symbol, "interval": interval, "startTime": cursor, "limit": 1000})
         r.raise_for_status()
         batch = r.json()
         if not batch:
             break
         rows += batch
-        cursor = batch[-1][0] + 15 * 60_000
+        cursor = batch[-1][0] + step_ms
         time.sleep(pause)
     return klines_frame(rows, now_ms)
 
 
-def recent_klines(base_url: str, symbol: str = "BTCUSDT", limit: int = 1000,
+def recent_klines(base_url: str, symbol: str = "BTCUSDT", limit: int = 1000, interval: str = "15m",
                   session=None) -> tuple[pd.DataFrame, datetime]:
     """The latest ``limit`` candles (the forming one included) and when they were requested.
 
@@ -349,7 +377,7 @@ def recent_klines(base_url: str, symbol: str = "BTCUSDT", limit: int = 1000,
     http = session or requests
     requested_at = datetime.now(timezone.utc)
     r = http.get(f"{base_url}/api/v3/klines", timeout=15, params={
-        "symbol": symbol, "interval": "15m", "limit": limit})
+        "symbol": symbol, "interval": interval, "limit": limit})
     r.raise_for_status()
     return klines_frame(r.json()), requested_at
 
@@ -371,4 +399,5 @@ def write_model_card(path: str, forecaster: Forecaster) -> None:
     """Human-readable sidecar with the training window and out-of-sample scores."""
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"version": forecaster.version, "trained_until": forecaster.trained_until,
+                   "candle_minutes": int(forecaster.candle.total_seconds() // 60),
                    "features": list(forecaster.features), **forecaster.meta}, f, indent=2)

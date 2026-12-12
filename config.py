@@ -1,14 +1,14 @@
 # ==================== CONFIGURATION FILE ====================
-# Bitcoin 15-minute forecaster dashboard
+# Bitcoin forecaster dashboard (15m, 1h and 4h candles)
 # Author: Ahmad Nur Fauzan
 # ============================================================
 
 # ==================== FORECASTER ====================
-# scripts/train_forecaster.py writes the artifact and its model card (.json).
-# The version is also the track-record key: bump it whenever the features or
-# training change, so a new model starts a fresh record instead of inheriting one.
-FORECASTER_VERSION = "gbm-q-v1"
-FORECASTER_PATH = "models/forecaster_v1.joblib"
+# One model per timeframe: versions, artifacts and training windows live in
+# timeframes.py. scripts/train_forecaster.py writes each artifact and its model
+# card (.json). A version is also that timeframe's track-record key: bump it
+# whenever the features or training change, so a new model starts a fresh
+# record instead of inheriting one.
 FORECASTER_STALE_DAYS = 30   # the model card asks for a retrain after this
 
 # ==================== TECHNICAL INDICATORS ====================
@@ -25,8 +25,8 @@ MACD_SIGNAL = 9  # Signal line period
 # ==================== DATA FETCHING ====================
 # Yahoo Finance Configuration (Fallback)
 TICKER_SYMBOL = "BTC-USD"
-DATA_PERIOD = "5d"  # Historical data period
-DATA_INTERVAL = "15m"  # Candle interval
+# Yahoo has no 4h candles: that timeframe is resampled from hourly ones.
+YF_INTERVALS = {"15m": ("5d", "15m"), "1h": ("60d", "1h"), "4h": ("60d", "1h")}
 MAX_RETRIES = 3  # Number of retry attempts for data fetching
 RETRY_DELAY_SECONDS = 1  # Delay between retries
 
@@ -37,7 +37,6 @@ RETRY_DELAY_SECONDS = 1  # Delay between retries
 DATA_SOURCE = "binance"  # Options: "binance", "yfinance"
 BINANCE_BASE_URL = "https://data-api.binance.vision"  # Alternative endpoint that works from US
 BINANCE_SYMBOL = "BTCUSDT"
-BINANCE_INTERVAL = "15m"  # Match with DATA_INTERVAL
 # 1000 (the per-request maximum) so the forecaster's EMA-200 feature matches
 # training within ~1%; with 500 it can be off by more than 100%.
 BINANCE_LIMIT = 1000
@@ -94,23 +93,17 @@ LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 # ==================== TELEGRAM ALERTS ====================
-# Telegram Bot Configuration
-TELEGRAM_BOT_TOKEN = ""  # Set via sidebar (keep empty for security)
-TELEGRAM_CHAT_ID = ""  # Set via sidebar (keep empty for security)
-
-# Alert Thresholds
-ALERT_RSI_OVERBOUGHT = 70  # RSI threshold for overbought alert
-ALERT_RSI_OVERSOLD = 30  # RSI threshold for oversold alert
-ALERT_MACD_CROSSOVER_ENABLED = True  # Enable MACD crossover detection
-
-# Alert Cooldown (prevent spam)
-ALERT_COOLDOWN_SECONDS = 300  # 5 minutes cooldown between same alert type
+# Credentials are secrets, never code: [telegram] bot_token / chat_id in the
+# Streamlit secrets for the owner page, and repository secrets for the job.
+ALERT_RSI_OVERBOUGHT = 70  # owner page RSI triggers
+ALERT_RSI_OVERSOLD = 30
 
 # ==================== APP METADATA ====================
 # Application Information
-APP_TITLE = "BTC 15-Minute Forecaster"
-APP_SUBTITLE = ("Probabilistic 15-minute forecast with a public track record, plus market regime, "
-                "liquidity, macro and risk tools for Bitcoin, in one dashboard.")
+APP_TITLE = "BTC Forecaster"
+APP_SUBTITLE = ("Probabilistic 15-minute, 1-hour and 4-hour forecasts with a public track record, "
+                "long-term tools for spot holders, and market regime, liquidity, macro and risk "
+                "context for Bitcoin, in one dashboard.")
 AUTHOR_NAME = "Ahmad Nur Fauzan"
 REPO_URL = "https://github.com/ENDUGI1/bitcoin-lstm-predictor"
 APP_URL = "https://btc-predict-lstm-057.streamlit.app/"

@@ -221,7 +221,7 @@ def _recent_table(record: list[tr.Prediction], rows: int) -> str:
 # ---------- Section ----------
 
 METHOD_NOTE = (
-    "Each forecast is made from finished candles only and targets the close of the 15-minute "
+    "Each forecast is made from finished candles only and targets the close of the "
     "candle forming at the time, so every visitor sees the same forecast. It is logged "
     "automatically, scored against Binance's close for that candle once it finishes, and can't be "
     "edited or deleted afterwards. A call is a hit when the close lands on the side the model "
@@ -263,7 +263,7 @@ def render(record: list[tr.Prediction], error: str | None, table_rows: int,
     if not record:
         _md(styles.empty_state(
             "No forecasts yet",
-            "The forecast above is logged automatically against its 15-minute target close and "
+            "The forecast above is logged automatically against its target close and "
             "scored here once that candle closes, so every number in this section comes from "
             "forecasts made in advance."))
         return

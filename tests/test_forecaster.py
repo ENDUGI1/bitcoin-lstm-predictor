@@ -9,14 +9,16 @@ import pytest
 
 import config
 import forecaster as fc
+import timeframes
 
 # Small trees so a test model trains in a fraction of a second.
 SMALL = dict(max_iter=30, learning_rate=0.1, max_leaf_nodes=7, min_samples_leaf=20,
              l2_regularization=0.0, random_state=0)
 
 
-def synthetic_klines(n: int = 3000, seed: int = 0, start: str = "2026-01-01") -> pd.DataFrame:
-    """15-minute candles with order flow; each return leans with the previous candle's flow."""
+def synthetic_klines(n: int = 3000, seed: int = 0, start: str = "2026-01-01",
+                     freq: str = "15min") -> pd.DataFrame:
+    """Candles with order flow; each return leans with the previous candle's flow."""
     rng = np.random.default_rng(seed)
     taker = np.clip(0.5 + rng.normal(0, 0.05, n), 0.05, 0.95)
     ret = rng.normal(0, 0.002, n)
@@ -30,7 +32,7 @@ def synthetic_klines(n: int = 3000, seed: int = 0, start: str = "2026-01-01") ->
         "Low": np.minimum(open_, close) * (1 - rng.uniform(0, 0.001, n)),
         "Volume": volume, "Trades": rng.integers(500, 1500, n).astype(float),
         "TakerBuyBase": volume * taker,
-    }, index=pd.date_range(start, periods=n, freq="15min", tz="UTC"))
+    }, index=pd.date_range(start, periods=n, freq=freq, tz="UTC"))
 
 
 @pytest.fixture(scope="module")
@@ -186,9 +188,9 @@ def test_walk_forward_trains_each_window_only_on_the_past(candles, monkeypatch):
     monkeypatch.setattr(fc, "HYPERPARAMS", SMALL)
     trained_until, real_train = [], fc.train
 
-    def spy(df, version, meta=None):
+    def spy(df, version, **kwargs):
         trained_until.append(df.index[-1])
-        return real_train(df, version, meta)
+        return real_train(df, version, **kwargs)
 
     monkeypatch.setattr(fc, "train", spy)
     folds, oos = fc.walk_forward(candles, folds=2, fold_days=5)
@@ -218,34 +220,84 @@ def test_klines_frame_drops_the_forming_candle_and_duplicates():
     assert df["Trades"].iloc[0] == 120.0
 
 
-# ---------- the shipped model ----------
+# ---------- other candle sizes ----------
 
-@pytest.fixture(scope="module")
-def shipped():
+@pytest.mark.parametrize("interval, minutes", [("15m", 15), ("1h", 60), ("4h", 240), ("1d", 1440)])
+def test_interval_strings_round_trip(interval, minutes):
+    assert fc.interval_delta(interval) == timedelta(minutes=minutes)
+    assert fc.interval_key(timedelta(minutes=minutes)) == interval
+
+
+def test_unknown_interval_is_rejected():
+    with pytest.raises(ValueError, match="unsupported interval"):
+        fc.interval_delta("3x")
+
+
+def test_hourly_model_forecasts_the_forming_hour(tmp_path):
+    hourly = synthetic_klines(n=1200, freq="1h")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fc, "HYPERPARAMS", SMALL)
+        model = fc.train(hourly, version="test-1h", candle=timedelta(hours=1))
+    model.save(str(tmp_path / "m.joblib"))
+    loaded = fc.Forecaster.load(str(tmp_path / "m.joblib"))
+    last_open = hourly.index[-1]
+
+    f = loaded.predict(hourly, now=last_open + timedelta(minutes=20))   # last candle still forming
+
+    assert loaded.candle == timedelta(hours=1) and f.candle == timedelta(hours=1)
+    assert f.base_time == hourly.index[-2] and f.target_time == last_open + timedelta(hours=1)
+
+
+def test_artifacts_without_a_candle_size_load_as_15_minutes(model, tmp_path):
+    import joblib
+    path = str(tmp_path / "old.joblib")
+    model.save(path)
+    blob = joblib.load(path)
+    del blob["candle_minutes"]
+    joblib.dump(blob, path)
+
+    assert fc.Forecaster.load(path).candle == timedelta(minutes=15)
+
+
+# ---------- the shipped models ----------
+
+FREQ = {"15m": "15min", "1h": "1h", "4h": "4h"}
+
+
+@pytest.fixture(scope="module", params=[tf.key for tf in timeframes.TIMEFRAMES])
+def shipped(request):
     if int(np.__version__.split(".")[0]) < 2:
-        pytest.fail("models/forecaster_v1.joblib was pickled under NumPy 2: "
+        pytest.fail("the models were pickled under NumPy 2: "
                     "install requirements.txt before running the tests")
+    tf = timeframes.get(request.param)
     with warnings.catch_warnings():
         warnings.simplefilter("error")                         # e.g. sklearn InconsistentVersionWarning
-        return fc.Forecaster.load(config.FORECASTER_PATH)
+        return tf, fc.Forecaster.load(tf.artifact)
 
 
-def test_shipped_model_matches_config_and_features(shipped, candles):
-    assert shipped.version == config.FORECASTER_VERSION
-    assert shipped.features == tuple(fc.build_features(candles).columns)
-    assert 0 < shipped.lean_threshold < 0.5
-    assert len(shipped.meta["walk_forward"]) >= 1
+def test_shipped_model_matches_its_timeframe_and_features(shipped, candles):
+    tf, model = shipped
+    assert model.version == tf.version
+    assert model.candle == tf.candle
+    assert model.features == tuple(fc.build_features(candles).columns)
+    assert 0 < model.lean_threshold < 0.5
+    assert len(model.meta["walk_forward"]) >= 1
 
 
-def test_shipped_model_forecasts(shipped, candles):
-    f = shipped.predict(candles, now=candles.index[-1] + timedelta(minutes=5))
+def test_shipped_model_forecasts(shipped):
+    tf, model = shipped
+    bars = synthetic_klines(n=1000, freq=FREQ[tf.key])
+
+    f = model.predict(bars, now=bars.index[-1] + tf.candle / 3)
 
     assert 0 < f.p_up < 1 and f.low < f.median < f.high
+    assert f.target_time == bars.index[-1] + tf.candle
 
 
 def test_model_card_describes_the_shipped_model(shipped):
-    with open(config.FORECASTER_PATH.replace(".joblib", ".json"), encoding="utf-8") as fh:
+    tf, model = shipped
+    with open(tf.artifact.replace(".joblib", ".json"), encoding="utf-8") as fh:
         card = json.load(fh)
 
-    assert (card["version"], card["trained_until"]) == (shipped.version, shipped.trained_until)
-    assert card["features"] == list(shipped.features)
+    assert (card["version"], card["trained_until"]) == (model.version, model.trained_until)
+    assert card["features"] == list(model.features)

@@ -1,18 +1,21 @@
-# Bitcoin Intraday Forecast
+# Bitcoin Forecaster
 
-A probabilistic forecaster for Bitcoin's next 15-minute close. Gradient-boosted
-trees read price, volatility and Binance order flow. Instead of one price, they
-give the chance the close finishes higher and the range it will likely land in.
-Every forecast goes into a public track record that can't be edited. Around it
-sits the market context a trader checks every day: sentiment, on-chain
-valuation, derivatives positioning, liquidity, macro and risk tools. Shipped as
-a Streamlit dashboard with live data.
+A probabilistic forecaster for Bitcoin's next close on 15-minute, 1-hour and
+4-hour candles. Gradient-boosted trees read price, volatility and Binance order
+flow. Instead of one price, they give the chance the close finishes higher and
+the range it will likely land in. Every forecast goes into a public track
+record that can't be edited, one per timeframe. Around it
+sits the market context a trader checks every day (sentiment, on-chain
+valuation, derivatives positioning, liquidity, macro and risk tools) and an
+Investor view for spot holders: a DCA simulator, halving cycles side by side,
+and how long holding has taken to pay off. Shipped as a Streamlit dashboard
+with live data.
 
 **[Live demo](https://btc-predict-lstm-057.streamlit.app/)**
 &nbsp;·&nbsp;
 **[Training script](./scripts/train_forecaster.py)**
 &nbsp;·&nbsp;
-**[Model card](./models/forecaster_v1.json)**
+**Model cards: [15m](./models/forecaster_v1.json) · [1h](./models/forecaster_1h_v1.json) · [4h](./models/forecaster_4h_v1.json)**
 
 <!--
   Drop a hero screenshot of the dashboard at `docs/hero.png` to render it here.
@@ -38,10 +41,10 @@ tool — not a generic AI demo.
 | | |
 |---|---|
 | **Model** | scikit-learn `HistGradientBoosting`: one classifier for the direction, three quantile regressors for the 10th, 50th and 90th percentile of the return |
-| **Inputs** | 28 features from finished candles: returns over 15 minutes to a day, volatility, candle range and body, RSI, MACD, distance from EMA 21/55/200, time of day, and Binance order flow (taker buy share, trade counts) |
+| **Inputs** | 28 features from finished candles: returns over 1 to 96 candles, volatility, candle range and body, RSI, MACD, distance from EMA 21/55/200, time of day, and Binance order flow (taker buy share, trade counts) |
 | **Output** | P(next close > last close), an 80% range, and a median |
-| **Training data** | Binance BTCUSDT 15-minute candles since June 2024 (~89,000) |
-| **Evaluation** | Walk-forward: each 30-day test window is predicted by a model trained only on data before it |
+| **Timeframes** | One model per candle size, same recipe ([`timeframes.py`](./timeframes.py)): 15m trained on candles since June 2024 (~89,000), 1h since 2020 (~61,000), 4h since 2018 (~19,600) |
+| **Evaluation** | Walk-forward: each test window (30, 90 and 180 days for 15m, 1h and 4h) is predicted by a model trained only on data before it |
 
 `build_features` is shared by training and the app, so the two can't drift
 apart. A test checks that the 1,000 candles the app fetches reproduce the
@@ -49,21 +52,29 @@ training features.
 
 ### Out-of-sample results
 
-Three 30-day windows, 8,631 forecasts, from September to December 2026:
+Three test windows per timeframe. "Base rate" is what always calling the side
+that happened more often would have scored on the same closes.
 
-| | Result | What to compare it with |
-|---|---|---|
-| Direction hit rate | **52.2%** | 51.5%: always calling the side that happened more often |
-| High-conviction calls (top 20%) | **53.2%** (95% interval 50.9–55.6%) | 51.3% |
-| 80% range coverage | **80.1%** | 80%, which is what a calibrated range should hit |
-| Median vs "no change" | **+0.1%** less error | 0 |
+| | 15m | 1h | 4h |
+|---|---|---|---|
+| Test period | Sep – Dec 2026 | Mar – Dec 2026 | Jun 2025 – Dec 2026 |
+| Forecasts | 8,631 | 6,479 | 3,240 |
+| Direction hit rate | **52.2%** | **53.0%** | **52.0%** |
+| Base rate | 51.5% | 50.8% | 50.3% |
+| Windows beating the base rate | 2 of 3 | 2 of 3 | 3 of 3 |
+| High-conviction calls (top 20%) | **53.2%** (50.9–55.6%) | **53.3%** (50.6–56.0%) | **54.2%** (50.3–58.0%) |
+| Base rate for those calls | 51.3% | 50.7% | 50.1% |
+| 80% range coverage | **80.1%** | **80.4%** | **79.3%** |
+| Median vs "no change" | +0.1% less error | +0.2% | +0.1% |
 
-The ranges are well calibrated. The directional edge is small: the model beat
-the base rate in 2 of the 3 windows, and the interval for high-conviction
-calls still overlaps the base rate. Treat it as a possible edge, not a
-proven one, and one smaller than typical trading costs. A 15-minute close is close to a random
-walk, and a model that claims 60%+ on it usually has the future leaking into
-its features.
+The ranges are well calibrated on every timeframe. The directional edge is
+small. On 1h and 4h the 95% interval for high-conviction calls only just clears
+the base rate; on 15m it doesn't. The 1h model was strong in its first two
+windows and below the base rate in the newest one. Treat these as possible
+edges, not proven ones, and smaller than typical trading costs. A short-horizon
+close is close to a random walk, and a model that claims 60%+ on it usually has
+the future leaking into its features. Settings were chosen on the two older
+windows of each timeframe; the newest window was only a final check.
 
 ### Why not an LSTM
 
@@ -115,12 +126,12 @@ forecasts while someone has it open. A scheduled GitHub Actions workflow
 [`scripts/run_forecast_job.py`](scripts/run_forecast_job.py) every 15 minutes
 instead. Each run:
 
-1. logs the forecast for the forming candle,
+1. logs the forecast for the forming candle on each timeframe (15m, 1h, 4h),
 2. scores every forecast whose close has passed,
 3. sends a Telegram alert for a high-conviction call, and
-4. once a day (00:03 UTC) sends a brief: price, the next forecast, the last
-   24 hours of the track record, high-impact US releases and the next FOMC
-   decision.
+4. once a day (00:03 UTC) sends a brief: price, the next forecast per
+   timeframe, the last 24 hours of each track record, high-impact US releases
+   and the next FOMC decision.
 
 Every step is safe to repeat. Only the first forecast per candle is stored,
 and only the run that stored it sends the alert, so overlapping or late runs
@@ -143,11 +154,23 @@ GitHub pauses scheduled workflows after 60 days without repository activity
 and emails a warning first; re-enable it from the *Actions* tab. Scheduled
 runs are free on public repositories.
 
+### Owner console
+
+A page for the site owner only, at `?page=owner`. It is not linked from the
+dashboard and stays locked until a password is set in the app's secrets. It
+shows whether the scheduled job is keeping up on each timeframe (newest
+forecast, closes waiting to be scored, the last 24 hours), sends a Telegram
+test message, and lets the owner turn on RSI and MACD-cross alerts for that
+browser tab, sent at most once per trigger per candle. Telegram credentials
+come from the secrets, so nothing is typed into a public page.
+
 ## Features
 
-The dashboard has five views.
+The dashboard has six views.
 
 **Forecast**
+- **Timeframe switch**: 15m, 1h or 4h. The chart, indicators, forecast, track
+  record and model card all follow it.
 - **Next-candle forecast**: the chance the next close finishes higher, an
   80% range with the live price on it, and whether the call is high-conviction
   or in the coin-flip zone, explained in plain language.
@@ -166,8 +189,20 @@ The dashboard has five views.
 - **TradingView drill-down** — opt-in embed for manual trendline / Fibonacci
   annotation (lazy-mounted so it doesn't slow first paint).
 - **Telegram alerts** — high-conviction calls and a daily brief from the
-  scheduled job, plus optional in-app alerts for RSI thresholds, MACD
-  crossovers and each new forecast.
+  scheduled job. Indicator alerts live on the owner console.
+
+**Investor**, for spot holders rather than traders
+- **Where the cycle stands**: distance below the all-time high, price against
+  its 200-week average (ranked against every day since 2014), and the day of
+  the halving cycle with the next halving dated from the current block height.
+- **DCA simulator**: buy a fixed amount weekly or monthly from any start date;
+  shows value, BTC accumulated, average cost, the deepest point underwater, and
+  how a lump sum on day one would have done instead.
+- **Halving cycles side by side**: each cycle as a multiple of its halving-day
+  price, with the peak and where each stood on today's day of the cycle.
+- **Patience, measured**: for every buy day since 2014, how often holding 1 to 4
+  years ended in profit, with the median and worst outcome, plus the long-term
+  price, 200-week average and drawdown history.
 
 **Market pulse**
 - **Market temperature** — sentiment, valuation, leverage, and trend blended
@@ -219,7 +254,7 @@ two typefaces, strict 4/8 pt grid, WCAG AA contrast, full
 | UI | Streamlit 1.52 · custom CSS module (`styles.py`) |
 | Charts | Plotly 5.18 (custom Quiet Quant theme) |
 | Market data | Binance public REST API · Yahoo Finance (`yfinance`) fallback |
-| Context data | OKX · Hyperliquid · Bybit · CoinMetrics community API · alternative.me — all public, no API keys |
+| Context data | OKX · Hyperliquid · Bybit · CoinMetrics community API · alternative.me · blockchain.info — all public, no API keys |
 | Macro data | FRED · federalreserve.gov · CME Fed funds futures (via Yahoo Finance) · ForexFactory weekly calendar · RSS from the Fed, Cointelegraph, Decrypt, The Block, Bitcoin Magazine — all public, no API keys |
 | Persistence | Supabase Postgres via its REST API, behind row-level security. Local JSON file when not configured |
 | Scheduling | GitHub Actions cron, every 15 minutes |
@@ -255,7 +290,8 @@ To keep a permanent track record, create a Supabase project, apply
 `.streamlit/secrets.toml` with your project URL and **publishable** key. On
 Streamlit Cloud, paste the same section into *App settings → Secrets*. The
 row-level security policies only let that key add forecasts and record each
-outcome once.
+outcome once. The optional `[owner]` and `[telegram]` sections in the same file
+unlock the owner console.
 
 To run the tests (offline, about 10 s):
 
@@ -264,8 +300,8 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-To retrain the forecaster (a few minutes; it downloads ~89,000 candles from
-Binance):
+To retrain a forecaster (a few minutes each; the 15-minute model downloads
+~89,000 candles from Binance):
 
 ```bash
 python scripts/train_forecaster.py
@@ -278,11 +314,13 @@ To try the scheduled job locally without touching the database or Telegram
 python scripts/run_forecast_job.py --dry-run --brief
 ```
 
-It runs the walk-forward test, trains the final model on everything, and
-writes `models/forecaster_v1.joblib` with its model card. Patterns in 15-minute
-returns fade, so retrain roughly monthly; the dashboard reminds you after 30
-days. If you change the features or the training, bump `FORECASTER_VERSION` in
-`config.py` so the new model starts a fresh track record.
+That trains the 15-minute model; pass `--timeframe 1h`, `--timeframe 4h` or
+`--timeframe all` for the others. Each run does the walk-forward test, trains
+the final model on everything, and writes the artifact named in
+`timeframes.py` with its model card. Patterns in short-horizon returns fade, so
+retrain roughly monthly; the dashboard reminds you after 30 days. If you change
+the features or the training, bump that timeframe's `version` in
+`timeframes.py` so the new model starts a fresh track record.
 
 Open `http://localhost:8501`. If the page hangs on first load and you've had
 Streamlit running on this port before, the cause is almost always a stale
@@ -298,19 +336,24 @@ workarounds:
 .
 ├── app.py                            # Streamlit entry point: forecast view, sidebar, view switcher
 ├── forecaster.py                     # Features, model, walk-forward evaluation — no UI
+├── timeframes.py                     # 15m / 1h / 4h: version, artifact, training window per model
 ├── forecast_view.py                  # Forecast card + model card — rendering only
 ├── forecast_job.py                   # Scheduled job: log, score, alert, daily brief — no UI
 ├── briefing.py                       # Telegram alert and daily brief text — pure functions
 ├── telegram_client.py                # Telegram Bot API transport
+├── owner.py                          # Owner console: access, job health, indicator triggers — no UI
+├── owner_view.py                     # Owner console page (?page=owner) — rendering only
 ├── market_intel.py                   # Market data + maths (fetchers, indicators, stats, models) — no UI
 ├── intel_views.py                    # Market pulse, Liquidity, Toolkit views — rendering only
+├── investor.py                       # DCA, drawdowns, holding periods, halving cycles — pure maths
+├── investor_view.py                  # Investor view — rendering only
 ├── track_record.py                   # Forecast storage, verification against real closes, statistics — no UI
 ├── track_record_view.py              # Track record section — rendering only
 ├── macro.py                          # Fed policy, FOMC odds, calendar, headlines, FOMC reactions — no UI
 ├── macro_view.py                     # Macro view + forecast event-risk warning — rendering only
 ├── styles.py                         # Quiet Quant: tokens, CSS, Plotly theme, components, SVG icons
 ├── config.py                         # Model + app parameters
-├── models/                           # Trained forecaster (.joblib) + its model card (.json)
+├── models/                           # One trained forecaster (.joblib) + model card (.json) per timeframe
 ├── scripts/train_forecaster.py       # Reproducible training and walk-forward evaluation
 ├── scripts/run_forecast_job.py       # Runs the scheduled job (GitHub Actions entry point)
 ├── supabase/migrations/              # Track record schema + row-level security policies
@@ -322,7 +365,7 @@ workarounds:
 ├── .github/workflows/forecast.yml    # Every 15 min: log, score, alert; daily brief
 └── .streamlit/
     ├── config.toml                   # Streamlit theme + server config
-    └── secrets.toml.example          # Shape of the Supabase secrets
+    └── secrets.toml.example          # Shape of the Supabase, owner and Telegram secrets
 ```
 
 ## Design system — Quiet Quant
@@ -351,7 +394,7 @@ hit rate against its interval and the base rate, not on its own.
 
 ## Disclaimer
 
-15-minute forecasts on cryptocurrency are inherently noisy. The model is blind
+Short-horizon forecasts on cryptocurrency are inherently noisy. The model is blind
 to news and macroeconomic events: its whole input is recent candles and Binance
 order flow. Treat the output as **one input among many**, never as financial
 advice. This project exists for educational and research purposes only.

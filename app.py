@@ -7,6 +7,7 @@ import base64
 import streamlit.components.v1 as components
 import plotly.graph_objects as go
 import logging
+import time
 
 # Import configuration
 import config
@@ -21,12 +22,14 @@ import intel_views
 import track_record as tr
 import track_record_view
 import macro_view
+import investor_view
 import forecaster as fc
 import forecast_view
-import briefing
-import telegram_client
+import owner
+import owner_view
+import timeframes
 
-VIEWS = ["Forecast", "Market pulse", "Liquidity", "Toolkit", "Macro"]
+VIEWS = ["Forecast", "Investor", "Market pulse", "Liquidity", "Toolkit", "Macro"]
 CHART_OVERLAYS = ["EMA 21", "EMA 55", "EMA 200", "Bollinger 20·2", "VWAP"]
 
 # ==================== LOGGING SETUP ====================
@@ -97,16 +100,25 @@ def inject_custom_css():
 inject_custom_css()
 
 # ==================== TRACK RECORD ====================
+def secret_section(name: str) -> dict:
+    """One ``[name]`` table of the Streamlit secrets, re-read on every run; empty if unset."""
+    try:
+        return dict(st.secrets.get(name) or {})
+    except FileNotFoundError:          # no secrets.toml, i.e. local development
+        return {}
+
+
+def owner_secrets() -> owner.OwnerSecrets:
+    return owner.OwnerSecrets.from_sections(secret_section("owner"), secret_section("telegram"))
+
+
 def get_prediction_store() -> tr.PredictionStore:
     """Supabase when its secrets are configured, a local JSON file otherwise.
 
     The secrets are re-read on every run and the store is cached per setting,
     so secrets edited in Streamlit Cloud take effect without a reboot.
     """
-    try:
-        section = dict(st.secrets.get("supabase") or {})
-    except FileNotFoundError:          # no secrets.toml, i.e. local development
-        section = {}
+    section = secret_section("supabase")
     return _store_for(section.get("url", ""), section.get("key", ""))
 
 
@@ -131,8 +143,8 @@ def load_track_record(model_version: str):
 
 # ==================== FORECAST ====================
 @st.cache_resource(show_spinner=False)
-def load_forecaster() -> fc.Forecaster:
-    model = fc.Forecaster.load(config.FORECASTER_PATH)
+def load_forecaster(timeframe: str) -> fc.Forecaster:
+    model = fc.Forecaster.load(timeframes.get(timeframe).artifact)
     logger.info(f"Forecaster {model.version} loaded, trained until {model.trained_until}")
     return model
 
@@ -177,24 +189,10 @@ def record_forecast(forecast: fc.Forecast, version: str) -> str:
     return track_record_view.log_status(result, forecast.target_time)
 
 
-def send_forecast_alert(forecast: fc.Forecast) -> None:
-    """Telegram the forecast once per candle per session, if the user turned it on."""
-    if not st.session_state.get('alert_settings', {}).get('prediction'):
-        return
-    bot_token = st.session_state.get('telegram_bot_token', '')
-    chat_id = st.session_state.get('telegram_chat_id', '')
-    if not (bot_token and chat_id) or st.session_state.get('alerted_target') == forecast.target_time:
-        return
-    message = briefing.forecast_alert(forecast, config.APP_URL)
-    sent, _ = telegram_client.send_message(bot_token, chat_id, message)
-    if sent:
-        st.session_state['alerted_target'] = forecast.target_time
-
-
 # ==================== FUNGSI AMBIL DATA LIVE ====================
-def get_binance_btc_data():
+def get_binance_btc_data(interval: str):
     """
-    Fetch real-time BTCUSDT data from Binance Public API.
+    Fetch real-time BTCUSDT candles of one interval from Binance Public API.
     Returns OHLCV plus Trades and TakerBuyBase (the forecaster's order-flow
     inputs). The last row is the candle still forming. Retries on failure.
     """
@@ -213,7 +211,7 @@ def get_binance_btc_data():
             url = f"{config.BINANCE_BASE_URL}/api/v3/klines"
             params = {
                 "symbol": config.BINANCE_SYMBOL,
-                "interval": config.BINANCE_INTERVAL,
+                "interval": interval,
                 "limit": config.BINANCE_LIMIT
             }
             
@@ -272,7 +270,19 @@ def get_binance_btc_data():
 
 
 
-def get_live_bitcoin_data():
+def _yahoo_candles(interval: str) -> pd.DataFrame:
+    """Yahoo Finance candles for the fallback path; 4h is resampled from hourly candles."""
+    period, yf_interval = config.YF_INTERVALS[interval]
+    df = yf.download(config.TICKER_SYMBOL, period=period, interval=yf_interval, progress=False)
+    if isinstance(df.columns, pd.MultiIndex):     # yf.download returns MultiIndex columns
+        df.columns = df.columns.get_level_values(0)
+    if not df.empty and yf_interval != interval:
+        df = df.resample(interval, origin="epoch").agg(
+            {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
+    return df
+
+
+def get_live_bitcoin_data(interval: str):
     """
     Fetch live Bitcoin data with fallback mechanism.
     Primary: Binance API (real-time)
@@ -284,7 +294,7 @@ def get_live_bitcoin_data():
     data_source = getattr(config, 'DATA_SOURCE', 'yfinance')
     
     if data_source == "binance":
-        df = get_binance_btc_data()
+        df = get_binance_btc_data(interval)
         if df is not None and not df.empty:
             logger.info(" Using Binance data (real-time)")
             # Track data source for UI indicator
@@ -297,19 +307,12 @@ def get_live_bitcoin_data():
     st.session_state['data_source_used'] = 'yfinance'
     
     # Fallback to yfinance
-    logger.info(f"Fetching Bitcoin data from yfinance: {config.TICKER_SYMBOL}, Period: {config.DATA_PERIOD}, Interval: {config.DATA_INTERVAL}")
+    logger.info(f"Fetching Bitcoin data from yfinance: {config.TICKER_SYMBOL}, interval {interval}")
     
     for i in range(config.MAX_RETRIES):
         try:
-            # Try fetching with yf.download wrapper which proved more stable
-            df = yf.download(config.TICKER_SYMBOL, period=config.DATA_PERIOD, interval=config.DATA_INTERVAL, progress=False)
-            
+            df = _yahoo_candles(interval)
             if not df.empty:
-                # Flatten MultiIndex columns if present (yf.download returns MultiIndex)
-                # This prevents "unsupported format string passed to Series.__format__" errors
-                if isinstance(df.columns, pd.MultiIndex):
-                    df.columns = df.columns.get_level_values(0)
-                
                 logger.info(f" yfinance data fetched successfully: {len(df)} candles")
                 return df
                 
@@ -358,70 +361,6 @@ def calculate_technical_indicators(df):
     df_features = df_features.dropna()
     logger.info(f"Technical indicators calculated. {len(df_features)} rows")
     return df_features
-
-# ==================== TELEGRAM ALERT SYSTEM ====================
-def check_and_send_alerts(bot_token, chat_id, rsi_val, macd_val, signal_val, current_price, alert_settings):
-    """Check conditions and send alerts if triggered"""
-    if not bot_token or not chat_id:
-        return
-    
-    alerts_sent = []
-    
-    # RSI Overbought Alert
-    if alert_settings.get('rsi_overbought', False) and rsi_val > config.ALERT_RSI_OVERBOUGHT:
-        message = f"""
- <b>RSI OVERBOUGHT ALERT</b>
-
- RSI: {rsi_val:.1f} (>{config.ALERT_RSI_OVERBOUGHT})
- BTC Price: ${current_price:,.2f}
-
- Market mungkin jenuh beli. Potensi koreksi turun.
-
- {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC
-"""
-        success, _ = telegram_client.send_message(bot_token, chat_id, message)
-        if success:
-            alerts_sent.append("RSI Overbought")
-    
-    # RSI Oversold Alert
-    if alert_settings.get('rsi_oversold', False) and rsi_val < config.ALERT_RSI_OVERSOLD:
-        message = f"""
- <b>RSI OVERSOLD ALERT</b>
-
- RSI: {rsi_val:.1f} (<{config.ALERT_RSI_OVERSOLD})
- BTC Price: ${current_price:,.2f}
-
- Market mungkin jenuh jual. Potensi rebound naik.
-
- {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC
-"""
-        success, _ = telegram_client.send_message(bot_token, chat_id, message)
-        if success:
-            alerts_sent.append("RSI Oversold")
-    
-    # MACD Crossover Alert
-    if alert_settings.get('macd_crossover', False):
-        hist = macd_val - signal_val
-        if abs(hist) < 5: # Close to crossover
-            trend = "BULLISH " if hist > 0 else "BEARISH "
-            message = f"""
- <b>MACD SIGNAL</b>
-
- MACD: {macd_val:.2f}
- Signal: {signal_val:.2f}
- Histogram: {hist:.2f}
-
-{trend}
-
- BTC Price: ${current_price:,.2f}
-
- {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC
-"""
-            success, _ = telegram_client.send_message(bot_token, chat_id, message)
-            if success:
-                alerts_sent.append("MACD Signal")
-    
-    return alerts_sent
 
 # ==================== ASSETS ====================
 def get_bitcoin_logo_base64():
@@ -517,7 +456,7 @@ def _add_price_overlays(fig, df, overlays, n_last=100):
         _line(mi.session_vwap(df), "VWAP", TOKENS["text_primary"], width=1.1, dash='dot')
 
 
-def create_main_chart(df, df_features, overlays=()):
+def create_main_chart(df, df_features, overlays=(), interval: str = "15m"):
     # Slice last 100 candles
     df_viz = df.iloc[-100:]
     df_feat = df_features.iloc[-100:]
@@ -531,7 +470,7 @@ def create_main_chart(df, df_features, overlays=()):
         shared_xaxes=True,
         vertical_spacing=0.045,
         row_heights=[0.52, 0.24, 0.24],
-        subplot_titles=('PRICE  ·  15M CANDLES', 'RSI 14', 'MACD 12·26·9'),
+        subplot_titles=(f'PRICE  ·  {interval.upper()} CANDLES', 'RSI 14', 'MACD 12·26·9'),
     )
 
     # 1. CANDLESTICK — desaturated direction tints, no wick noise.
@@ -630,6 +569,42 @@ def _keep_view_selected():
         st.session_state["qq_view"] = st.session_state.get("qq_view_last", "Forecast")
 
 
+def _keep_timeframe_selected():
+    if st.session_state.get("qq_tf") is None:
+        st.session_state["qq_tf"] = st.session_state.get("qq_tf_last", timeframes.DEFAULT.key)
+    st.session_state["qq_tf_last"] = st.session_state["qq_tf"]
+
+
+def selected_timeframe() -> timeframes.Timeframe:
+    """The timeframe picked in the Forecast view, kept while other views are open.
+
+    Read at the top of the run, before the picker renders, because the market
+    data and model above it depend on it.
+    """
+    return timeframes.get(st.session_state.get("qq_tf") or
+                          st.session_state.get("qq_tf_last", timeframes.DEFAULT.key))
+
+
+REFRESH_SECONDS = 60
+_FULL_RUN_AT = "qq_full_run_at"
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def _live_refresh():
+    """Re-run the whole app about once a minute while Auto-refresh is on.
+
+    A fragment also runs once inside every full run; that run is recognised by
+    the fresh timestamp ``main`` just stored, and skipped.
+    """
+    if time.monotonic() - st.session_state.get(_FULL_RUN_AT, 0.0) >= REFRESH_SECONDS - 5:
+        st.rerun()
+
+
+def _span_label(candles: int, candle: timedelta) -> str:
+    hours = candles * candle.total_seconds() / 3600
+    return f"{hours:.0f}h" if hours < 48 else f"{hours / 24:.0f}d"
+
+
 def _copyright_years() -> str:
     """'2025' during the first year, '2025–2026' afterwards, so it never goes stale."""
     now = datetime.now(timezone.utc).year
@@ -649,7 +624,7 @@ def render_footer():
                     <div style="font-family:var(--qq-font-sans); font-size:15px;
                                 font-weight:600; color:var(--qq-text-primary);
                                 line-height:1.4;">
-                        Probabilistic 15-minute Bitcoin forecasting
+                        Probabilistic Bitcoin forecasting · 15m · 1h · 4h
                     </div>
                     <div style="font-family:var(--qq-font-sans); font-size:13px;
                                 color:var(--qq-text-muted); margin-top:6px; line-height:1.55;">
@@ -672,7 +647,7 @@ def render_footer():
                                 color:var(--qq-text-secondary); line-height:1.7;">
                         Streamlit · scikit-learn · Plotly · Supabase<br/>
                         Binance · OKX · Hyperliquid<br/>
-                        CoinMetrics · alternative.me · FRED
+                        CoinMetrics · alternative.me · FRED · blockchain.info
                     </div>
                 </div>
             </div>
@@ -690,7 +665,9 @@ def render_footer():
 
 # ==================== MAIN APP LAYOUT ====================
 def main():
-    model, model_err = mi.safe(load_forecaster)
+    st.session_state[_FULL_RUN_AT] = time.monotonic()
+    tf = selected_timeframe()
+    model, model_err = mi.safe(load_forecaster, tf.key)
 
     # --- Sidebar ---
     with st.sidebar:
@@ -705,7 +682,7 @@ def main():
                 <div style="font-family:'JetBrains Mono', monospace; font-size:11px;
                             letter-spacing:0.18em; text-transform:uppercase;
                             color:var(--qq-text-muted); line-height:1.4;">
-                    BTC · 15M<br/>
+                    BTC<br/>
                     <span style="color:var(--qq-text-faint);">Forecaster</span>
                 </div>
             </div>
@@ -714,7 +691,8 @@ def main():
         # Model meta — terse, mono labels
         if model is not None:
             trained = pd.Timestamp(model.trained_until)
-            model_lines = (f"<div>Gradient boosting · {len(model.features)} features</div>"
+            model_lines = (f"<div>{tf.name} model · gradient boosting</div>"
+                           f"<div>{len(model.features)} features</div>"
                            "<div>Price, volatility, order flow</div>"
                            "<div>Output · P(higher) + 80% range</div>"
                            f"<div>Trained to · {trained:%d %b %Y}</div>")
@@ -735,75 +713,11 @@ def main():
             st.success("Cache cleared. Reloading fresh data…")
             st.rerun()
 
-        # Telegram Alert Settings
-        st.write("---")
-        st.markdown('<div class="qq-eyebrow">Alerts</div>', unsafe_allow_html=True)
-
-        # Bot Credentials
-        with st.expander("Telegram credentials", expanded=False):
-            bot_token = st.text_input(
-                "Bot token",
-                value="",
-                type="password",
-                help="Get from @BotFather on Telegram",
-                key="telegram_bot_token"
-            )
-            chat_id = st.text_input(
-                "Chat ID",
-                value="",
-                help="Get from @userinfobot on Telegram",
-                key="telegram_chat_id"
-            )
-
-            # Test Connection Button
-            if st.button("Test connection", width="stretch"):
-                if bot_token and chat_id:
-                    test_msg = f"""
-<b>Connection test successful</b>
-
-Bot is connected to your Telegram account.
-You will receive alerts here.
-
-{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC
-"""
-                    success, msg = telegram_client.send_message(bot_token, chat_id, test_msg)
-                    if success:
-                        st.success("Test message sent. Check your Telegram.")
-                    else:
-                        st.error(f"Failed: {msg}")
-                else:
-                    st.warning("Please enter both Bot Token and Chat ID.")
-
-        # Alert Toggles
-        st.markdown('<div class="qq-eyebrow" style="margin-top:14px;">Triggers</div>',
-                    unsafe_allow_html=True)
-        alert_rsi_overbought = st.checkbox("RSI overbought (>70)", value=False, key="alert_rsi_ob")
-        alert_rsi_oversold   = st.checkbox("RSI oversold (<30)",   value=False, key="alert_rsi_os")
-        alert_macd           = st.checkbox("MACD signal cross",    value=False, key="alert_macd")
-        alert_prediction     = st.checkbox("New forecast (each candle)", value=False, key="alert_pred")
-        
-        # Store alert settings in session state
-        if 'alert_settings' not in st.session_state:
-            st.session_state['alert_settings'] = {}
-        
-        st.session_state['alert_settings'] = {
-            'rsi_overbought': alert_rsi_overbought,
-            'rsi_oversold': alert_rsi_oversold,
-            'macd_crossover': alert_macd,
-            'prediction': alert_prediction
-        }
-        
-        # Note: bot_token and chat_id are automatically stored in session_state
-        # by Streamlit widgets with key="telegram_bot_token" and key="telegram_chat_id"
-        # No need to manually assign them here
-        
         # Auto-Refresh Toggle
         st.markdown('<div class="qq-eyebrow" style="margin-top:14px;">Mode</div>',
                     unsafe_allow_html=True)
-        refresh = st.checkbox("Auto-refresh (live)", value=False,
-                              help="Re-run the app on every interaction tick.")
-        if refresh:
-            st.rerun()
+        refresh = st.checkbox("Auto-refresh (live)", value=False, key="qq_auto_refresh",
+                              help=f"Reload the data every {REFRESH_SECONDS} seconds.")
 
         # Author Credit — quiet, no gradients, mono labels
         st.write("---")
@@ -820,12 +734,15 @@ You will receive alerts here.
             </div>
         """, unsafe_allow_html=True)
 
+    if refresh:
+        _live_refresh()
+
     # ===== DATA LOAD ===== (moved above the header so we have authoritative timestamps)
     # Split into two spinners so the user can SEE which phase is slow
     # (network vs. indicator computation). Helps diagnose hangs.
     _t0 = datetime.now()
     with st.spinner("Fetching market data from Binance…"):
-        df_raw = get_live_bitcoin_data()
+        df_raw = get_live_bitcoin_data(tf.key)
     _t1 = datetime.now()
     with st.spinner("Computing technical indicators…"):
         df_full = calculate_technical_indicators(df_raw)
@@ -842,7 +759,7 @@ You will receive alerts here.
     delta_pct     = (delta / prev_price) * 100 if prev_price else 0.0
 
     last_candle_time = df_raw.index[-1]
-    next_candle_time = last_candle_time + timedelta(minutes=15)
+    next_candle_time = last_candle_time + tf.candle
     data_source_used = st.session_state.get('data_source_used', 'unknown')
 
     # 1. HERO STRIP — small logo + status row
@@ -857,37 +774,24 @@ You will receive alerts here.
     )
     st.markdown(
         styles.hero_strip(
-            brand_label="BTC · 15M FORECASTER",
+            brand_label="BTC FORECASTER",
             logo_b64=logo_b64,
             status_html=status_html,
         ),
         unsafe_allow_html=True,
     )
 
-    # Indicator readings — needed by Telegram alerts regardless of the active view.
+    # Indicator readings for the Forecast view's KPI cards.
     rsi_val    = df_full['RSI_14'].iloc[-1]
     macd_val   = df_full['MACD_12_26_9'].iloc[-1]
     signal_val = df_full['MACDs_12_26_9'].iloc[-1]
     hist       = macd_val - signal_val
 
-    # Check and send Telegram alerts (if enabled)
-    if 'alert_settings' in st.session_state and st.session_state.get('alert_settings'):
-        bot_token = st.session_state.get('telegram_bot_token', '')
-        chat_id = st.session_state.get('telegram_chat_id', '')
-
-        if bot_token and chat_id:
-            alerts_sent = check_and_send_alerts(
-                bot_token,
-                chat_id,
-                rsi_val,
-                macd_val,
-                signal_val,
-                current_price,
-                st.session_state['alert_settings']
-            )
-
-            if alerts_sent:
-                logger.info(f"Alerts sent: {', '.join(alerts_sent)}")
+    if owner_view.is_requested():
+        reading, _ = mi.safe(owner.reading_from_indicators, df_full, current_price)
+        owner_view.render(owner_secrets(), get_prediction_store(), timeframes.TIMEFRAMES, reading,
+                          tf.key, datetime.now(timezone.utc), config.APP_URL)
+        return
 
     # VIEW SWITCHER — each view only fetches what it renders.
     # Seeded through Session State (not `default=`) so the selection survives the
@@ -900,7 +804,9 @@ You will receive alerts here.
     st.session_state["qq_view_last"] = view
 
     if view != "Forecast":
-        if view == "Market pulse":
+        if view == "Investor":
+            investor_view.render_investor()
+        elif view == "Market pulse":
             intel_views.render_market_pulse()
         elif view == "Liquidity":
             intel_views.render_liquidity()
@@ -911,6 +817,15 @@ You will receive alerts here.
         render_footer()
         return
 
+    # TIMEFRAME — drives the data, chart, forecast, track record and model card below.
+    st.session_state.setdefault("qq_tf", tf.key)
+    st.session_state["qq_tf_last"] = tf.key
+    st.segmented_control(
+        "Timeframe", [t.key for t in timeframes.TIMEFRAMES], key="qq_tf",
+        format_func=lambda key: timeframes.get(key).key.upper(),
+        on_change=_keep_timeframe_selected, label_visibility="collapsed",
+    )
+
     # 2. PAGE HEADER — h1 + subtitle + meta (timestamps)
     meta_html = (
         f'<div>Last candle&nbsp;&nbsp;{last_candle_time.strftime("%H:%M")} UTC</div>'
@@ -918,7 +833,7 @@ You will receive alerts here.
     )
     st.markdown(
         styles.page_header(
-            eyebrow_text="Bitcoin · 15-minute intraday",
+            eyebrow_text=f"Bitcoin · {tf.name} candles",
             title="Intraday price forecast.",
             subtitle="Gradient-boosted trees read price, volatility and Binance order flow to "
                      "estimate the chance of a higher next close and the range it will likely "
@@ -993,14 +908,14 @@ You will receive alerts here.
 
     # ===== MARKET ACTIVITY =====
     st.markdown(
-        styles.section_header("Market activity", "PAST 100 CANDLES · 25h"),
+        styles.section_header("Market activity", f"PAST 100 CANDLES · {_span_label(100, tf.candle)}"),
         unsafe_allow_html=True,
     )
     overlays = st.pills(
         "Overlays", CHART_OVERLAYS, selection_mode="multi",
         default=["EMA 21", "EMA 55"], key="chart_overlays", label_visibility="collapsed",
     ) or []
-    st.plotly_chart(create_main_chart(df_raw, df_full, overlays), width="stretch",
+    st.plotly_chart(create_main_chart(df_raw, df_full, overlays, tf.key), width="stretch",
                     config={"displayModeBar": False})
 
     # TradingView Interactive Chart — LAZY MOUNT.
@@ -1048,10 +963,10 @@ You will receive alerts here.
     # only, so every visitor sees the same forecast and it is logged without a button.
     st.markdown(
         styles.section_header("Next-candle forecast",
-                              f"+15 MIN HORIZON · {next_candle_time.strftime('%H:%M UTC')}"),
+                              f"+{tf.horizon} HORIZON · {next_candle_time.strftime('%H:%M UTC')}"),
         unsafe_allow_html=True,
     )
-    macro_view.render_event_risk()
+    macro_view.render_event_risk(ahead=max(timedelta(hours=1), tf.candle))
     if model is None:
         forecast_view.render_unavailable(f"The model file couldn't be loaded: {model_err}.")
     else:
@@ -1060,11 +975,10 @@ You will receive alerts here.
             forecast_view.render_unavailable(forecast_err)
         else:
             log_html = record_forecast(forecast, model.version)
-            send_forecast_alert(forecast)
             forecast_view.render_forecast(forecast, current_price, log_html, model.meta.get("lean"))
 
     # ===== TRACK RECORD =====
-    record, record_err = load_track_record(config.FORECASTER_VERSION)
+    record, record_err = load_track_record(tf.version)
     track_record_view.render(record, record_err, config.TRACK_RECORD_TABLE_ROWS,
                              lean_threshold=model.lean_threshold if model else None)
 

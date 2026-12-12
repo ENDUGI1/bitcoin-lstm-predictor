@@ -1285,7 +1285,7 @@ def scale_bar(value: float, ticks=("Cold", "Neutral", "Hot"), lo: float = 0, hi:
 def probability_gauge(p_up: float, lean_threshold: float, span: float = 0.2) -> str:
     """Where p_up sits between "lower" and "higher", zoomed to 50% ± ``span``.
 
-    Real 15-minute probabilities rarely leave 40–60%, so a full 0–100 track would
+    Real short-horizon probabilities rarely leave 40–60%, so a full 0–100 track would
     pin the marker to the middle. The shaded zone is 50% ± ``lean_threshold``.
     """
     def pos(p: float) -> float:

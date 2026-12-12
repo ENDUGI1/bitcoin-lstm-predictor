@@ -135,7 +135,7 @@ def render_market_pulse():
         eyebrow_text="Bitcoin · market regime",
         title="Market regime, at a glance.",
         subtitle="Sentiment, on-chain valuation and derivatives positioning: the slow-moving "
-                 "context a 15-minute model cannot see.",
+                 "context a price-only model cannot see.",
         meta_html=f"<div>{now:%H:%M} UTC</div><div>{live}/{len(res)} sources live</div>",
     ))
 

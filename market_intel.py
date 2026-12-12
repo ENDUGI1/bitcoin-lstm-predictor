@@ -37,6 +37,9 @@ BYBIT_URL = "https://api.bybit.com/v5"
 HYPERLIQUID_URL = "https://api.hyperliquid.xyz/info"
 FNG_URL = "https://api.alternative.me/fng/"
 COINMETRICS_URL = "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics"
+# Plain-text block height, tried in order. mempool.space is blocked on some networks.
+BLOCK_HEIGHT_URLS = ("https://blockchain.info/q/getblockcount",
+                     "https://mempool.space/api/blocks/tip/height")
 
 # Typical maintenance-margin rate for the BTC perp first tier (≈0.4–0.5%).
 MAINT_MARGIN = 0.004
@@ -135,6 +138,23 @@ def fetch_fear_greed() -> pd.DataFrame:
         "label": [r["value_classification"] for r in rows],
     })
     return df.drop_duplicates("date").set_index("date").sort_index()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_block_height() -> int:
+    """Current Bitcoin block height, for dating the next halving. First source that answers wins."""
+    errors = []
+    for url in BLOCK_HEIGHT_URLS:
+        try:
+            r = requests.get(url, headers=_HEADERS, timeout=(3, HTTP_TIMEOUT))
+            r.raise_for_status()
+            height = int(r.text.strip())
+            if height <= 0:
+                raise ValueError(f"implausible block height {height}")
+            return height
+        except (requests.RequestException, ValueError) as e:
+            errors.append(f"{url.split('/')[2]}: {type(e).__name__}")
+    raise RuntimeError("; ".join(errors))
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
