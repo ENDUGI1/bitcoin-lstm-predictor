@@ -166,3 +166,39 @@ def test_below_200_week_is_false_until_the_average_exists():
 
     assert not below.iloc[:1000].any() and bool(below.iloc[-1])
     assert list(inv.boost_when(below).iloc[[0, -1]]) == [1.0, inv.SMART_BOOST]
+
+
+# ---------- base rates ----------
+
+def _daily(values, start="2024-01-01"):
+    return pd.Series(values, index=pd.date_range(start, periods=len(values), freq="D"), dtype=float)
+
+
+def test_base_rates_count_each_finished_calendar_period_once():
+    # 2024-01-01 is a Monday: 21 days are three full Monday-to-Sunday weeks; the 22nd starts a fourth
+    prices = _daily(100 * 1.01 ** np.arange(22))                         # up 1% every day
+
+    day, week = inv.base_rates(prices, periods=(("1 day", "D"), ("1 week", "W-SUN")), since="2024-01-01")
+
+    assert (day.n, day.up_share) == (21, 1.0) and day.median == pytest.approx(0.01)
+    assert week.n == 2                                                   # the running fourth week is left out
+    assert week.median == pytest.approx(1.01 ** 7 - 1)
+    assert day.up_ci[1] == pytest.approx(1.0) and day.up_ci[0] < 0.9           # 21 for 21 is still a small sample
+
+
+def test_base_rates_split_ups_and_downs_and_report_the_spread():
+    moves = np.tile([0.02, -0.01], 50)                                    # alternate up 2%, down 1%
+    prices = _daily(100 * np.cumprod(np.r_[1, 1 + moves]))
+
+    day, = inv.base_rates(prices, periods=(("1 day", "D"),), since="2000-01-01")
+
+    assert day.n == 100 and day.up_share == pytest.approx(0.5)
+    assert day.low == pytest.approx(-0.01) and day.high == pytest.approx(0.02)
+
+
+def test_monthly_base_rates_start_at_since_and_skip_the_running_month():
+    prices = _daily(np.linspace(100, 200, 100), start="2024-01-01")       # Jan 1 .. Apr 9
+
+    month, = inv.base_rates(prices, periods=(("1 month", "M"),), since="2024-03-01")
+
+    assert month.n == 1 and month.up_share == 1.0                         # March only; April is still running

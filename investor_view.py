@@ -269,6 +269,23 @@ def _section_cycles(prices: pd.Series, cycle: inv.CyclePosition) -> None:
         "roadmap."))
 
 
+def _section_base_rates(rates: list[inv.BaseRate]) -> None:
+    _md(styles.section_header("A day, a week, a month", "EVERY PERIOD SINCE 2014"))
+    faint = '<span style="color:var(--qq-text-faint);">'
+    rows = [[r.period.capitalize(), f"{r.n:,}",
+             f"{r.up_share:.1%} {faint}({r.up_ci[0]:.1%} – {r.up_ci[1]:.1%})</span>",
+             _pct(r.median), f"{_pct(r.low)} to {_pct(r.high)}"] for r in rates]
+    _md(styles.table(["Period", "Periods", "Closed higher (95%)", "Median change", "80% of periods moved"],
+                     rows, numeric=(1, 2, 3, 4)))
+    _md(styles.note(
+        "Every finished calendar day, week (Monday to Sunday) and month since 2014, each close against "
+        "the one before, with no overlap. These are base rates, not forecasts. Models for these horizons "
+        "were tested on price histories from five exchanges and data feeds, back to 2011, and with "
+        "sentiment, on-chain and futures funding data added; none called the direction better than "
+        "expecting the more common side. "
+        "That is why the Forecast view stops at 4-hour candles."))
+
+
 def _section_holding(prices: pd.Series, ma200w: pd.Series, odds: list[inv.HoldingOdds]) -> None:
     _md(styles.section_header("Patience, measured", "EVERY BUY DAY SINCE 2014"))
     rows = [[f"{o.years} year{'s' if o.years > 1 else ''}", f"{o.starts:,}", _share(o.profitable),
@@ -299,7 +316,8 @@ def render_investor() -> None:
         eyebrow_text="Bitcoin · long-term holding",
         title="For holders, not traders.",
         subtitle="How buying and holding spot Bitcoin has gone: a dollar-cost averaging "
-                 "simulator, where the halving cycle stands, and how long patience has taken.",
+                 "simulator, where the halving cycle stands, what a day, week or month usually "
+                 "does, and how long patience has taken.",
         meta_html=(f"<div>Daily closes to {oc.index[-1]:%d %b %Y}</div>" if oc is not None else "")
                   + f"<div>{now:%H:%M} UTC</div>",
     ))
@@ -317,5 +335,6 @@ def render_investor() -> None:
     _md(styles.callout(DISCLAIMER, "warning"))
     _section_dca(prices, oc["mvrv"], now.date())
     _section_cycles(prices, cycle)
+    _section_base_rates(inv.base_rates(prices))
     _section_holding(prices, ma200w, odds)
     _md(styles.source_line("SOURCE · COINMETRICS COMMUNITY API (DAILY CLOSE) · BLOCKCHAIN.INFO (BLOCK HEIGHT)"))

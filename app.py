@@ -621,9 +621,30 @@ def _live_refresh():
         st.rerun()
 
 
-def _span_label(candles: int, candle: timedelta) -> str:
-    hours = candles * candle.total_seconds() / 3600
-    return f"{hours:.0f}h" if hours < 48 else f"{hours / 24:.0f}d"
+def _span_label(index: pd.DatetimeIndex) -> str:
+    """Time covered from the first to the last candle shown: "25h", "17d", "1.9y"."""
+    hours = (index[-1] - index[0]).total_seconds() / 3600 if len(index) > 1 else 0.0
+    if hours < 48:
+        return f"{hours:.0f}h"
+    days = hours / 24
+    return f"{days:.0f}d" if days < 365 else f"{days / 365.25:.1f}y"
+
+
+FORECAST_CANDLES = "forecast"           # the chart follows the forecast's own candle size
+
+
+def chart_interval(tf: timeframes.Timeframe, choice: str | None) -> str:
+    """Candle size for the Market activity chart: a longer one picked for context, else the forecast's."""
+    return choice if choice in config.CONTEXT_CANDLES else tf.key
+
+
+def _keep_candles_selected():
+    if st.session_state.get("chart_candles") is None:
+        st.session_state["chart_candles"] = FORECAST_CANDLES
+
+
+def _candles_label(tf: timeframes.Timeframe):
+    return lambda choice: f"{tf.key.upper()} · FORECAST" if choice == FORECAST_CANDLES else choice.upper()
 
 
 def _copyright_years() -> str:
@@ -928,16 +949,37 @@ def main():
     # (Timestamps and data source live in the hero strip + page header already.)
 
     # ===== MARKET ACTIVITY =====
-    st.markdown(
-        styles.section_header("Market activity", f"PAST 100 CANDLES · {_span_label(100, tf.candle)}"),
-        unsafe_allow_html=True,
+    # The candle picker is read before it renders, because the header above it names the span.
+    interval = chart_interval(tf, st.session_state.get("chart_candles"))
+    chart_raw, chart_err = ((df_raw, None) if interval == tf.key
+                            else mi.safe(mi.fetch_klines, interval, config.CONTEXT_CANDLE_LIMIT))
+    span = f" · {_span_label(chart_raw.index[-100:])}" if chart_raw is not None else ""
+    st.markdown(styles.section_header("Market activity", f"PAST 100 CANDLES{span}"),
+                unsafe_allow_html=True)
+    st.session_state.setdefault("chart_candles", FORECAST_CANDLES)
+    st.segmented_control(
+        "Candles", [FORECAST_CANDLES, *config.CONTEXT_CANDLES], key="chart_candles",
+        format_func=_candles_label(tf), on_change=_keep_candles_selected, label_visibility="collapsed",
     )
     overlays = st.pills(
         "Overlays", CHART_OVERLAYS, selection_mode="multi",
         default=["EMA 21", "EMA 55"], key="chart_overlays", label_visibility="collapsed",
     ) or []
-    st.plotly_chart(create_main_chart(df_raw, df_full, overlays, tf.key), width="stretch",
-                    config={"displayModeBar": False})
+    if chart_raw is None:
+        st.markdown(styles.empty_state(f"{interval.upper()} candles unavailable",
+                                       f"Binance — {chart_err}. Retried on the next refresh."),
+                    unsafe_allow_html=True)
+    else:
+        chart_full = df_full if interval == tf.key else calculate_technical_indicators(chart_raw)
+        st.plotly_chart(create_main_chart(chart_raw, chart_full, overlays, interval), width="stretch",
+                        config={"displayModeBar": False})
+    if interval != tf.key:
+        st.markdown(styles.note(
+            f"{interval.upper()} candles are here for the longer view and carry no forecast. The "
+            f"forecast below stays on {tf.name} candles: models for days, weeks and months were tested "
+            f"on price histories back to 2011 and with sentiment, on-chain and funding data added, "
+            f"and none called the direction better than expecting the more common side. The Investor view shows how often each period has closed higher."),
+            unsafe_allow_html=True)
 
     # TradingView Interactive Chart — LAZY MOUNT.
     # st.expander still executes its body when collapsed, so previously the iframe was

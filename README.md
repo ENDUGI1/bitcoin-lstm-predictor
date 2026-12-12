@@ -8,7 +8,7 @@ record that can't be edited, one per timeframe. Around it
 sits the market context a trader checks every day (sentiment, on-chain
 valuation, derivatives positioning, liquidity, macro and risk tools) and an
 Investor view for spot holders: a DCA simulator, halving cycles side by side,
-and how long holding has taken to pay off. Shipped as a Streamlit dashboard
+what a day, week or month usually does, and how long holding has taken to pay off. Shipped as a Streamlit dashboard
 with live data.
 
 **[Live demo](https://btc-predict-lstm-057.streamlit.app/)**
@@ -108,6 +108,39 @@ average while the price moved $73, and the predicted move had no correlation
 with the real one (−0.004). Predicting a single price is the wrong target for
 this horizon. A calibrated probability and range are both more honest and more
 useful.
+
+### Why no daily or longer forecast
+
+Daily, weekly and monthly models were built and tested the same way as the
+live ones: trained only on the past, scored on the three most recent years,
+against always calling the more common direction (51.8% of days closed higher
+in those years). None beat it.
+
+| Data | History | Daily hit rate (3 settings) |
+|---|---|---|
+| Binance, all features | Aug 2017 | 51.2–51.9% |
+| Binance, price and volume only | Aug 2017 | 50.1–52.0% |
+| Coinbase | Jul 2015 | 49.5–51.5% |
+| Bitfinex | Mar 2013 | 50.5–51.5% |
+| Yahoo Finance | Sep 2014 | 48.4–50.4% |
+| Bitstamp | Aug 2011 | 50.3–51.1% |
+| Binance + Fear & Greed | Aug 2017 | 50.9–52.5% |
+| Binance + on-chain (MVRV, active addresses, hash rate) | Aug 2017 | 49.9–52.1% |
+| Binance + futures funding rate | Aug 2017 | 50.3–54.4% |
+
+Every one of them also had a negative Brier skill: its stated chances were
+worse than the base rate's. Longer history did not help, because every exchange
+quotes the same price and the older years come from a much smaller market. The
+best row, funding rate at 54.4%, was the best of 15 tries; on the three years
+before, which played no part in picking it, the same setting hit 50.7% against a
+base rate of 52.3%. Weekly data gives about 500 training rows and 52 test weeks a
+year, and it lost to the base rate (47–49% vs 54.5%). There are not enough
+monthly candles to train on at all, and proving a monthly edge would take
+centuries of closes.
+
+So the forecasts stop at 4-hour candles. The chart still shows daily, weekly
+and monthly candles for context, and the Investor view shows how often each of
+those periods has closed higher since 2014, as history rather than prediction.
 
 ## Live pipeline
 
@@ -212,6 +245,8 @@ The dashboard has six views.
   80% range with the live price on it, and whether the call is high-conviction
   or in the coin-flip zone, explained in plain language.
 - **Chart overlays** — EMA 21 / 55 / 200, Bollinger bands, and session VWAP.
+- **Longer candles for context** — the chart switches to daily, weekly or monthly
+  candles; those carry no forecast (see *Why no daily or longer forecast*).
 - **Event-risk warning**: flags a high-impact US release (CPI, payrolls, FOMC)
   that lands within the forecast window, since the model only sees the market itself.
 - **Public track record**: every forecast is logged before its candle closes
@@ -246,6 +281,9 @@ The dashboard has six views.
   result stated either way.
 - **Halving cycles side by side**: each cycle as a multiple of its halving-day
   price, with the peak and where each stood on today's day of the cycle.
+- **A day, a week, a month**: every finished calendar day, week and month since
+  2014, with how often it closed higher (95% interval), the median change and the
+  range 80% of them stayed in. Base rates, not forecasts.
 - **Patience, measured**: for every buy day since 2014, how often holding 1 to 4
   years ended in profit, with the median and worst outcome, plus the long-term
   price, 200-week average and drawdown history.

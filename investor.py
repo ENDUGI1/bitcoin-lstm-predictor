@@ -1,4 +1,4 @@
-"""Long-horizon maths for spot investors: DCA, drawdowns, holding periods, halving cycles.
+"""Long-horizon maths for spot investors: DCA, drawdowns, base rates, holding periods, halving cycles.
 
 Pure functions over a daily price series (UTC dates, e.g. CoinMetrics PriceUSD).
 No Streamlit and no network: ``investor_view`` fetches and renders.
@@ -13,6 +13,8 @@ from datetime import date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
+
+from track_record import wilson_interval
 
 HALVINGS = (date(2012, 11, 28), date(2016, 7, 9), date(2020, 5, 11), date(2024, 4, 20))
 NEXT_HALVING_BLOCK = 1_050_000
@@ -197,6 +199,49 @@ def holding_odds(prices: pd.Series, years=(1, 2, 3, 4), since: str = "2014-01-01
             continue
         out.append(HoldingOdds(n, len(ret), float((ret > 0).mean()), float(ret.median()),
                                float(ret.min())))
+    return out
+
+
+# ==============================================================================
+# BASE RATES
+# ==============================================================================
+
+# Calendar periods as pandas period frequencies: weeks run Monday to Sunday,
+# like Binance's weekly candle.
+BASE_RATE_PERIODS = (("1 day", "D"), ("1 week", "W-SUN"), ("1 month", "M"))
+
+
+@dataclass(frozen=True)
+class BaseRate:
+    period: str
+    n: int                               # finished periods, none overlapping
+    up_share: float                      # closed above the previous period's close
+    up_ci: tuple[float, float]           # 95% Wilson interval of up_share
+    median: float                        # median close-to-close change
+    low: float                           # 10th percentile change
+    high: float                          # 90th percentile change
+
+
+def base_rates(prices: pd.Series, periods=BASE_RATE_PERIODS, since: str = "2014-01-01") -> list[BaseRate]:
+    """How every finished day, week and month since ``since`` closed against the one before.
+
+    Calendar periods do not overlap, so each one is an independent count. The
+    period still running is left out: its label falls after the last close.
+    """
+    s = daily_prices(prices)
+    out = []
+    for label, freq in periods:
+        closes = s.groupby(s.index.to_period(freq)).last()
+        closes.index = closes.index.end_time.normalize()          # each period at its last day
+        closes = closes[closes.index <= s.index[-1]]
+        change = (closes / closes.shift(1) - 1).dropna()
+        change = change[change.index >= pd.Timestamp(since)]
+        if change.empty:
+            continue
+        up = int((change > 0).sum())
+        out.append(BaseRate(label, len(change), up / len(change), wilson_interval(up, len(change)),
+                            float(change.median()), float(change.quantile(0.1)),
+                            float(change.quantile(0.9))))
     return out
 
 
