@@ -172,8 +172,28 @@ def _fig_reliability(table: list[dict]) -> go.Figure:
     return fig
 
 
-def _calibration(table: list[dict]) -> None:
-    gap = fc.calibration_error(table)
+_OVERCONFIDENT = {("up", "down"): "strongest up and down calls", ("up",): "strongest up calls",
+                  ("down",): "strongest down calls"}
+
+
+def _recalibration_text(test: dict | None) -> str:
+    """What the isotonic recalibration test found, for the calibration note."""
+    if not test:
+        return ""
+    raw, iso = test["raw"], test["isotonic"]
+    measured = (f"the gap went from {raw['gap'] * 100:.1f} to {iso['gap'] * 100:.1f} pts and the log loss "
+                f"from {raw['log_loss']:.4f} to {iso['log_loss']:.4f} (lower is better) over "
+                f"{test['n']:,} later test calls")
+    if test["applied"]:
+        return (f" These chances are recalibrated: an isotonic map fitted on earlier test windows was "
+                f"applied to later ones it never saw, and {measured}. The first window was spent fitting "
+                f"the map, so the scores here cover the windows after it.")
+    return (f" Recalibrating with an isotonic map fitted on earlier test windows was tried on later ones "
+            f"it never saw: {measured}. It did not improve both, so the model's own chances stand.")
+
+
+def _calibration(table: list[dict], recalibration: dict | None = None) -> None:
+    gap, chance = fc.calibration_error(table), fc.chance_gap(table)
     n = sum(b["n"] for b in table)
     _md('<div class="qq-eyebrow" style="margin:28px 0 12px 0;">Calibration · does 55% mean 55%?</div>')
     chart, text = st.columns([1.15, 1], gap="large")
@@ -183,13 +203,20 @@ def _calibration(table: list[dict]) -> None:
         _md(styles.kpi_grid([styles.kpi_card(
             "AVERAGE CALIBRATION GAP", f"{gap * 100:.1f} pts",
             styles.pill(f"{n:,} test calls"),
-            "Between the chance the model gave<br/>and how often it happened")], columns=1))
+            f"A perfectly calibrated model would still<br/>show about {chance * 100:.1f} pts by chance "
+            f"with this many calls")], columns=1))
         low, high = table[0], table[-1]
         reading = (f"At its most confident tenth the model said {high['p_mean']:.1%} and the close finished "
                    f"higher {high['up_rate']:.1%} of the time; at the other end it said {low['p_mean']:.1%} "
                    f"and {low['up_rate']:.1%} happened.")
-        if fc.overconfident_at_extremes(table):
-            reading += " Its strongest calls are overconfident: read them as closer to even than stated."
+        ends = fc.overconfident_ends(table)
+        if ends:
+            reading += (f" Its {_OVERCONFIDENT[ends]} are further off than chance explains: read them as "
+                        f"closer to even than stated.")
+        else:
+            reading += (" Both ends sit inside their 95% intervals, so the gap is about what chance alone "
+                        "produces with this many calls.")
+        reading += _recalibration_text(recalibration)
         _md(styles.note(
             f"Each dot is a tenth of the test calls, grouped by the chance of a higher close the model "
             f"gave, against how often the close really finished higher, with its 95% interval. Dots on "
@@ -233,7 +260,7 @@ def render_model_card(model: fc.Forecaster, now: datetime, stale_after_days: int
     _md(styles.table(["Test window", "Calls", "Hit rate", "Base rate", "Edge", "Top fifth",
                       "In 80% range"], _fold_rows(folds), numeric=(1, 2, 3, 4, 5, 6)))
     if model.meta.get("reliability"):
-        _calibration(model.meta["reliability"])
+        _calibration(model.meta["reliability"], model.meta.get("recalibration"))
 
     age_days = (now - trained).days
     if age_days > stale_after_days:

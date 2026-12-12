@@ -200,6 +200,68 @@ def test_walk_forward_trains_each_window_only_on_the_past(candles, monkeypatch):
     assert trained_until == [s - 2 * fc.CANDLE for s in starts]
     assert oos.index.min() == starts[0] + fc.CANDLE and oos.index.max() == end
     assert sum(f["n"] for f in folds) == int((oos["y"] != 0).sum())
+    assert oos.groupby("fold").size().index.tolist() == [0, 1]
+
+
+# ---------- recalibration ----------
+
+def _windows(p_up: np.ndarray, up_rate, folds: int = 3, seed: int = 3) -> tuple[list[dict], pd.DataFrame]:
+    """Out-of-sample calls whose real frequency of a higher close is ``up_rate(p_up)``."""
+    rng = np.random.default_rng(seed)
+    n = len(p_up)
+    up = rng.random(n) < up_rate(p_up)
+    oos = pd.DataFrame({"p_up": p_up, "q10": -0.01, "q50": 0.0, "q90": 0.01,
+                        "y": np.where(up, 0.001, -0.001), "fold": np.repeat(np.arange(folds), n // folds)},
+                       index=pd.date_range("2026-01-01", periods=n, freq="15min", tz="UTC"))
+    folds_meta = [{"start": f"w{k}", "end": f"w{k + 1}"} for k in range(folds)]
+    return folds_meta, oos
+
+
+def test_an_isotonic_map_that_fixes_overconfidence_is_kept_and_rescored():
+    p = np.random.default_rng(1).uniform(0.2, 0.8, 9000)
+    folds, oos = _windows(p, lambda q: 0.5 + (q - 0.5) / 3)           # every call three times too bold
+
+    r = fc.recalibrate(folds, oos)
+
+    assert r.applied and r.test["applied"]
+    assert r.test["isotonic"]["gap"] < r.test["raw"]["gap"] / 2
+    assert r.test["isotonic"]["log_loss"] < r.test["raw"]["log_loss"]
+    assert [f["start"] for f in r.folds] == ["w1", "w2"]                 # the first window fitted the map
+    assert len(r.oos) == 6000 and r.oos["p_up"].quantile([0.05, 0.95]).between(0.35, 0.65).all()
+    assert r.calibrator.predict([0.8])[0] == pytest.approx(0.6, abs=0.05)
+
+
+def test_a_map_that_does_not_help_later_windows_is_not_kept():
+    p = np.random.default_rng(2).uniform(0.45, 0.55, 3000)
+    folds, oos = _windows(p, lambda q: q)                                 # already calibrated
+
+    r = fc.recalibrate(folds, oos)
+
+    assert not r.applied and r.test["applied"] is False and r.calibrator is None
+    assert r.folds is folds and r.oos is oos
+    assert r.test["n"] == 2000
+
+
+def test_one_window_leaves_nothing_to_test_a_map_on():
+    folds, oos = _windows(np.full(300, 0.6), lambda q: q, folds=1)
+
+    r = fc.recalibrate(folds, oos)
+
+    assert r.test is None and not r.applied and r.oos is oos
+
+
+def test_a_kept_map_is_applied_to_every_forecast_and_saved(model, tmp_path):
+    from sklearn.isotonic import IsotonicRegression
+    feats = fc.build_features(synthetic_klines(n=400)).iloc[-5:]
+    halve = IsotonicRegression(out_of_bounds="clip").fit([0.0, 1.0], [0.25, 0.75])  # p -> 0.25 + p / 2
+    calibrated = fc.replace(model, calibrator=halve)
+
+    raw, mapped = model.predict_frame(feats), calibrated.predict_frame(feats)
+
+    assert np.allclose(mapped["p_up"], 0.25 + raw["p_up"] / 2)
+    assert mapped[["q10", "q50", "q90"]].equals(raw[["q10", "q50", "q90"]])
+    calibrated.save(str(tmp_path / "m.joblib"))
+    assert np.allclose(fc.Forecaster.load(str(tmp_path / "m.joblib")).predict_frame(feats)["p_up"], mapped["p_up"])
 
 
 # ---------- Binance rows ----------
@@ -324,9 +386,25 @@ def test_calibration_error_is_the_call_weighted_gap():
     assert fc.calibration_error([]) is None and fc.reliability(pd.DataFrame({"p_up": [], "y": []})) == []
 
 
-def test_overconfidence_needs_both_extremes_to_fall_short():
-    shrunk = [{"p_mean": 0.43, "up_rate": 0.47}, {"p_mean": 0.50, "up_rate": 0.50}, {"p_mean": 0.58, "up_rate": 0.53}]
-    one_sided = [{"p_mean": 0.43, "up_rate": 0.40}, {"p_mean": 0.58, "up_rate": 0.53}]
+def _bin(p_mean, up_rate, ci):
+    return {"p_mean": p_mean, "up_rate": up_rate, "n": 500, "ci": list(ci)}
 
-    assert fc.overconfident_at_extremes(shrunk)
-    assert not fc.overconfident_at_extremes(one_sided) and not fc.overconfident_at_extremes(shrunk[:1])
+
+def test_an_end_is_overconfident_only_when_its_interval_excludes_the_stated_chance():
+    both = [_bin(0.43, 0.47, (0.44, 0.51)), _bin(0.50, 0.50, (0.46, 0.54)), _bin(0.59, 0.52, (0.48, 0.56))]
+    noise = [_bin(0.44, 0.47, (0.42, 0.53)), _bin(0.61, 0.56, (0.50, 0.61 + 0.002))]   # nearer 50%, inside the CI
+
+    assert fc.overconfident_ends(both) == ("up", "down")
+    assert fc.overconfident_ends(noise) == ()
+    assert fc.overconfident_ends([_bin(0.47, 0.47, (0.43, 0.51)), both[2]]) == ("up",)
+    assert fc.overconfident_ends(both[:1]) == ()
+
+
+def test_chance_gap_is_what_a_calibrated_model_shows_from_sampling_alone():
+    small = [{"p_mean": 0.5, "up_rate": 0.5, "n": 100}]
+    large = [{"p_mean": 0.5, "up_rate": 0.5, "n": 10_000}]
+
+    # E|k/n - 1/2| for n = 100 at p = 1/2 is about 0.0396; it shrinks like 1/sqrt(n)
+    assert fc.chance_gap(small) == pytest.approx(0.0396, abs=0.001)
+    assert fc.chance_gap(large) == pytest.approx(fc.chance_gap(small) / 10, rel=0.05)
+    assert fc.chance_gap([]) is None

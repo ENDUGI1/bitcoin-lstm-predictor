@@ -19,6 +19,7 @@ in ``models/registry.json``; the monthly ``retrain`` workflow runs it this way.
 import argparse
 import os
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,7 +33,8 @@ import timeframes  # noqa: E402
 RELEASE_NOTE = (
     "Each candidate was walk-forward tested on data it never trained on and had to pass the "
     "quality gate in `release.py`. Merging makes the proposed versions live; each starts a fresh "
-    "track record, and the previous model files are removed (they stay in the git history).")
+    "track record, the previous one stays listed under Earlier models, and the previous model files "
+    "are removed (they stay in the git history).")
 
 
 def fit_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None, version: str) -> fc.Forecaster:
@@ -47,6 +49,8 @@ def fit_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None, versi
     print(f"Walk-forward: {folds} folds x {tf.fold_days} days ...")
     results, oos = fc.walk_forward(df, folds=folds, fold_days=tf.fold_days, candle=tf.candle,
                                    hyperparams=params)
+    recal = fc.recalibrate(results, oos)
+    results, oos = recal.folds, recal.oos
     lean = fc.lean_calibration(oos)
     print(f"  {'test window':23} {'n':>5} {'hit':>6} {'majority':>8} {'top 20%':>7} "
           f"{'brier skill':>11} {'80% cover':>9} {'width':>6}")
@@ -57,6 +61,11 @@ def fit_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None, versi
     print(f"  leans (top {lean['share']:.0%} conviction, |p-0.5| >= {lean['threshold']:.4f}): "
           f"{lean['hit_rate']:.3f} right over {lean['n']:,} calls (95% CI {lean['hit_ci'][0]:.3f}-"
           f"{lean['hit_ci'][1]:.3f}) vs {lean['majority_rate']:.3f} always-majority")
+    if recal.test:
+        raw, iso = recal.test["raw"], recal.test["isotonic"]
+        print(f"  isotonic recalibration on later windows: gap {raw['gap']:.4f} -> {iso['gap']:.4f}, "
+              f"log loss {raw['log_loss']:.5f} -> {iso['log_loss']:.5f}: "
+              f"{'applied (scores above are recalibrated)' if recal.applied else 'not applied'}")
 
     print("Training the final model on all candles ...")
     model = fc.train(df, version=version, candle=tf.candle, hyperparams=params, meta={
@@ -64,9 +73,9 @@ def fit_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None, versi
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "data_start": df.index[0].isoformat(), "rows": len(df),
         "walk_forward": results, "lean": lean, "reliability": fc.reliability(oos),
-        "hyperparameters": params,
+        "recalibration": recal.test, "hyperparameters": params,
     })
-    return model
+    return replace(model, calibrator=recal.calibrator)
 
 
 def _card(artifact: str) -> str:
@@ -93,7 +102,7 @@ def release_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None, r
             path = os.path.join(ROOT, old)
             if os.path.exists(path):
                 os.remove(path)
-        registry[tf.key] = {"version": version, "artifact": artifact}
+        registry[tf.key] = timeframes.release_entry(tf, version, artifact)
     print("Gate:", "passed" if gate.passed else "failed: " + "; ".join(gate.failures))
     return release.summary_line(tf.key, version, gate)
 

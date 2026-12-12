@@ -20,7 +20,7 @@ import json
 import logging
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -161,6 +161,7 @@ class Forecaster:
     trained_until: str
     meta: dict = field(default_factory=dict)
     candle: timedelta = CANDLE
+    calibrator: object | None = None     # isotonic map of P(up), kept only when it passed `recalibrate`
 
     @property
     def lean_threshold(self) -> float:
@@ -172,7 +173,8 @@ class Forecaster:
         """Vectorised p_up and return quantiles for every row of a feature frame."""
         X = feats[list(self.features)]
         out = pd.DataFrame(index=feats.index)
-        out["p_up"] = self.classifier.predict_proba(X)[:, 1]
+        p_up = self.classifier.predict_proba(X)[:, 1]
+        out["p_up"] = self.calibrator.predict(p_up) if self.calibrator is not None else p_up
         qs = np.column_stack([self.quantile_models[q].predict(X) for q in QUANTILES])
         qs.sort(axis=1)                       # independently fitted quantiles may cross
         for i, q in enumerate(QUANTILES):
@@ -204,7 +206,7 @@ class Forecaster:
             "format": ARTIFACT_FORMAT, "version": self.version, "features": list(self.features),
             "classifier": self.classifier, "quantile_models": self.quantile_models,
             "trained_until": self.trained_until, "meta": self.meta,
-            "candle_minutes": int(self.candle.total_seconds() // 60),
+            "candle_minutes": int(self.candle.total_seconds() // 60), "calibrator": self.calibrator,
             "sklearn_version": sklearn.__version__,
         }, path, compress=3)
 
@@ -217,7 +219,8 @@ class Forecaster:
         return cls(version=blob["version"], features=tuple(blob["features"]),
                    classifier=blob["classifier"], quantile_models=blob["quantile_models"],
                    trained_until=blob["trained_until"], meta=blob.get("meta", {}),
-                   candle=timedelta(minutes=blob.get("candle_minutes", 15)))
+                   candle=timedelta(minutes=blob.get("candle_minutes", 15)),
+                   calibrator=blob.get("calibrator"))
 
 
 def _training_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -290,7 +293,8 @@ def walk_forward(df: pd.DataFrame, folds: int = 3, fold_days: int = 30, candle: 
     """Train on everything before each fold and score the fold, oldest first.
 
     Returns the per-fold scores and every out-of-sample prediction (with the
-    realised return in column ``y``), for calibrating what counts as a lean.
+    realised return in column ``y`` and the window's position in ``fold``), for
+    calibrating what counts as a lean.
     """
     data = _training_frame(df)
     end = data.index[-1]
@@ -301,7 +305,7 @@ def walk_forward(df: pd.DataFrame, folds: int = 3, fold_days: int = 30, candle: 
         model = train(df.loc[: start - 2 * candle], version="walk-forward", candle=candle,
                       hyperparams=hyperparams)
         test = data[(data.index > start) & (data.index <= stop)]
-        pred = model.predict_frame(test).assign(y=test["y"])
+        pred = model.predict_frame(test).assign(y=test["y"], fold=len(results))
         res = score(pred, test["y"])
         res.update(start=f"{start:%Y-%m-%d}", end=f"{stop:%Y-%m-%d}")
         results.append(res)
@@ -363,19 +367,121 @@ def reliability(oos: pd.DataFrame, bins: int = RELIABILITY_BINS) -> list[dict]:
     return table
 
 
-def overconfident_at_extremes(table: list[dict]) -> bool:
-    """True when both the lowest and the highest bin happened closer to 50% than predicted."""
+def overconfident_ends(table: list[dict]) -> tuple[str, ...]:
+    """The ends ("up", "down") whose strongest calls fell short of their stated chance beyond chance.
+
+    An end counts only when its bin's 95% interval excludes the chance it was
+    given: a point estimate a little nearer 50% is what noise alone produces.
+    """
     if len(table) < 2:
-        return False
+        return ()
     low, high = table[0], table[-1]
-    return (abs(high["up_rate"] - 0.5) < abs(high["p_mean"] - 0.5)
-            and abs(low["up_rate"] - 0.5) < abs(low["p_mean"] - 0.5))
+    ends = []
+    if high["p_mean"] > 0.5 and high["ci"][1] < high["p_mean"]:
+        ends.append("up")
+    if low["p_mean"] < 0.5 and low["ci"][0] > low["p_mean"]:
+        ends.append("down")
+    return tuple(ends)
 
 
 def calibration_error(table: list[dict]) -> float | None:
     """Call-weighted mean gap between the predicted chance and the observed frequency."""
     n = sum(b["n"] for b in table)
     return sum(b["n"] * abs(b["p_mean"] - b["up_rate"]) for b in table) / n if n else None
+
+
+def chance_gap(table: list[dict]) -> float | None:
+    """The gap a perfectly calibrated model would still show, on average, with the same bins.
+
+    Each bin of n calls stated p and lands at k/n with k ~ Binomial(n, p), so
+    even a perfect model shows E|k/n − p| > 0. Measured gaps near this are noise.
+    """
+    n_total = sum(b["n"] for b in table)
+    if not n_total:
+        return None
+    expected = 0.0
+    for b in table:
+        n, p = b["n"], b["p_mean"]
+        k = np.arange(n + 1)
+        expected += n * float(np.sum(_binomial_pmf(n, p) * np.abs(k / n - p)))
+    return expected / n_total
+
+
+def _binomial_pmf(n: int, p: float) -> np.ndarray:
+    """P(k successes in n trials) for k = 0..n, in log space so large n doesn't overflow."""
+    p = min(max(p, 1e-12), 1 - 1e-12)
+    k = np.arange(n + 1)
+    log_choose = np.array([math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) for i in k])
+    return np.exp(log_choose + k * math.log(p) + (n - k) * math.log1p(-p))
+
+
+# ==============================================================================
+# RECALIBRATION
+# ==============================================================================
+
+@dataclass(frozen=True)
+class Recalibration:
+    """The outcome of testing an isotonic map of P(up) on walk-forward windows it was not fitted to.
+
+    When the map is kept, ``folds`` and ``oos`` describe the model as it will
+    run (with the map) on the windows after the first, which was spent fitting
+    it. Otherwise they are the walk-forward results, unchanged.
+    """
+    test: dict | None                 # held-out log loss and calibration gap, raw vs isotonic
+    calibrator: object | None         # fitted on every test window; None when not kept
+    folds: list[dict]
+    oos: pd.DataFrame
+
+    @property
+    def applied(self) -> bool:
+        return self.calibrator is not None
+
+
+def log_loss(p: np.ndarray, up: np.ndarray) -> float:
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return float(-np.mean(up * np.log(p) + (1 - up) * np.log(1 - p)))
+
+
+def _fit_isotonic(scored: pd.DataFrame):
+    from sklearn.isotonic import IsotonicRegression
+    return IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(
+        scored["p_up"].values, (scored["y"] > 0).values)
+
+
+def _calibration_scores(scored: pd.DataFrame) -> dict:
+    return {"log_loss": round(log_loss(scored["p_up"].values, (scored["y"] > 0).values), 5),
+            "gap": round(calibration_error(reliability(scored)), 5)}
+
+
+def recalibrate(folds: list[dict], oos: pd.DataFrame) -> Recalibration:
+    """Fit an isotonic map of P(up) on earlier test windows; keep it only if it helps the later ones.
+
+    Each window from the second on is recalibrated with a map fitted only on
+    the windows before it, so nothing is judged on data it was fitted to. The
+    map is kept when it lowers both the log loss and the calibration gap of
+    those windows; it is then refitted on every window for the live model.
+    """
+    unchanged = Recalibration(None, None, folds, oos)
+    windows = sorted(oos["fold"].unique())
+    if len(windows) < 2:
+        return unchanged
+    scored = oos[oos["y"] != 0]
+    parts = []
+    for w in windows[1:]:
+        part = oos[oos["fold"] == w]
+        earlier = _fit_isotonic(scored[scored["fold"] < w])
+        parts.append(part.assign(p_up=earlier.predict(part["p_up"].values)))
+    held_out = pd.concat(parts)
+    raw = scored[scored["fold"] > windows[0]]
+    test = {"n": len(raw), "raw": _calibration_scores(raw),
+            "isotonic": _calibration_scores(held_out[held_out["y"] != 0])}
+    test["applied"] = (test["isotonic"]["log_loss"] < test["raw"]["log_loss"]
+                       and test["isotonic"]["gap"] < test["raw"]["gap"])
+    if not test["applied"]:
+        return replace(unchanged, test=test)
+    rescored = [{**score(part, part["y"]), "start": folds[w]["start"], "end": folds[w]["end"]}
+                for w, part in held_out.groupby("fold")]
+    return Recalibration(test, _fit_isotonic(scored), rescored, held_out)
 
 
 # ==============================================================================

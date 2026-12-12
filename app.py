@@ -143,6 +143,14 @@ def load_track_record(model_version: str):
     return record or [], err
 
 
+@st.cache_data(ttl=config.ARCHIVE_TTL, show_spinner=False)
+def load_archived(version: str):
+    """(record summary of a retired model or None, error reason or None)."""
+    record, err = mi.safe(tr.load_record, get_prediction_store(), version,
+                          config.ARCHIVE_WINDOW, _binance_closes)
+    return (tr.archived(version, record), None) if record is not None else (None, err)
+
+
 def scoreboard_rows(tfs: Sequence[timeframes.Timeframe]) -> list[scoreboard.ScoreRow]:
     """Testing and live scores for every timeframe (models and records are cached)."""
     rows = []
@@ -994,6 +1002,7 @@ def main():
     record, record_err = load_track_record(tf.version)
     track_record_view.render(record, record_err, config.TRACK_RECORD_TABLE_ROWS,
                              lean_threshold=model.lean_threshold if model else None)
+    track_record_view.render_archive([(v, *load_archived(v)) for v in tf.retired[:config.ARCHIVE_MODELS]])
 
     # ===== MODEL CARD =====
     if model is not None:

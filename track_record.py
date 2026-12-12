@@ -258,10 +258,20 @@ class SupabaseStore:
         }, body={"actual_close": float(actual_close), "verified_at": to_utc(verified_at).isoformat()},
             prefer="return=minimal")
 
+    PAGE = 1000                                   # Supabase returns at most this many rows a request
+
     def recent(self, model_version: str, limit: int) -> list[Prediction]:
-        rows = self._call("GET", params={
-            "model_version": f"eq.{model_version}", "order": "target_time.desc", "limit": str(limit),
-        })
+        """Newest first, paged so that limits above the server's row cap are honoured."""
+        rows: list[dict] = []
+        while len(rows) < limit:
+            size = min(self.PAGE, limit - len(rows))
+            page = self._call("GET", params={
+                "model_version": f"eq.{model_version}", "order": "target_time.desc",
+                "limit": str(size), "offset": str(len(rows)),
+            })
+            rows += page
+            if len(page) < size:
+                break
         return [Prediction.from_record(r) for r in rows]
 
 
@@ -435,6 +445,21 @@ class TrackStats:
         if hi < self.majority_rate:
             return Verdict.BELOW_BASE
         return Verdict.UNPROVEN
+
+
+@dataclass(frozen=True)
+class ArchivedModel:
+    """A model a retrain replaced, and the record it left behind."""
+    version: str
+    first: datetime | None                   # first close it was scored on
+    last: datetime | None                    # last close it was scored on
+    stats: TrackStats | None                 # None when none of its forecasts was scored
+
+
+def archived(version: str, record: Iterable[Prediction]) -> ArchivedModel:
+    done = _verified(record)
+    return ArchivedModel(version, done[0].target_time if done else None,
+                         done[-1].target_time if done else None, summarize(done))
 
 
 def _verified(predictions: Iterable[Prediction]) -> list[Prediction]:

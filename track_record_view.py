@@ -262,7 +262,8 @@ def _scoreboard_cells(row: "ScoreRow") -> list[str]:
         _pct_vs(tested["hit_rate"], tested["majority_rate"]) if tested else "—",
         (f"{lean['hit_rate']:.1%} <span style=\"color:var(--qq-text-faint);\">"
          f"({lean['hit_ci'][0]:.1%} – {lean['hit_ci'][1]:.1%})</span>") if lean else "—",
-        f"{row.calibration_gap * 100:.1f} pts" if row.calibration_gap is not None else "—",
+        (f"{row.calibration_gap * 100:.1f} pts <span style=\"color:var(--qq-text-faint);\">"
+         f"vs {row.chance_gap * 100:.1f} by chance</span>") if row.calibration_gap is not None else "—",
         f"{live.n:,}" if live else "0",
         _pct_vs(live.hit_rate, live.majority_rate) if live else "—",
         verdict_pill(live.verdict) if live else styles.pill("No closes yet"),
@@ -283,6 +284,31 @@ def render_scoreboard(rows: Sequence["ScoreRow"], selected: str) -> None:
         "closes the uncertainty is wide, so the verdict stays <em>not proven</em> until the 95% interval "
         f"clears the base rate, and no verdict is given before {tr.MIN_CLOSES_FOR_VERDICT} closes. "
         "The highlighted row is the timeframe shown above."))
+
+
+def _archive_cells(entry: tr.ArchivedModel | None, version: str, err: str | None) -> list[str]:
+    if entry is None:
+        return [f"<code>{version}</code>", "—", "—", "—", "—", styles.pill(f"Unavailable: {err}")]
+    s = entry.stats
+    if s is None:
+        return [f"<code>{version}</code>", "—", "0", "—", "—", styles.pill("No closes scored")]
+    period = f"{entry.first:%d %b %Y} → {entry.last:%d %b %Y}"
+    coverage = f"{s.coverage:.1%}" if s.coverage is not None else "—"
+    return [f"<code>{version}</code>", period, f"{s.n:,}", _pct_vs(s.hit_rate, s.majority_rate), coverage,
+            verdict_pill(s.verdict)]
+
+
+def render_archive(entries: Sequence[tuple[str, tr.ArchivedModel | None, str | None]]) -> None:
+    """Records of the models this timeframe ran before a retrain replaced them, newest first."""
+    if not entries:
+        return
+    _md('<div class="qq-eyebrow" style="margin:28px 0 12px 0;">Earlier models · records kept as they ended</div>')
+    _md(styles.table(["Version", "Scored closes", "Closes", "Hit rate vs base", "80% range coverage", "Verdict"],
+                     [_archive_cells(entry, version, err) for version, entry, err in entries],
+                     numeric=(2, 3, 4)))
+    _md(styles.note(
+        "Each monthly retrain goes live under a new version with a fresh record, so a new model never "
+        "inherits an old one's results. The old records stay here, unchanged, scored the same way."))
 
 
 def render(record: list[tr.Prediction], error: str | None, table_rows: int,

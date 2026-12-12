@@ -74,11 +74,21 @@ windows of each timeframe; the newest window was only a final check.
 
 **Calibration.** Grouping the test calls into tenths by the stated chance of a
 higher close and checking how often each tenth really closed higher gives an
-average gap of 2.0 points on 15m, 2.3 on 1h and 2.9 on 4h. The middle of the
-range holds up. The extremes don't: at its most confident the 1h model said
-58.7% and 51.9% happened, so the strongest calls are overconfident and are
-better read as closer to even. The Forecast view draws this as a reliability
-chart under each model card.
+average gap of 2.0 points on 15m, 2.3 on 1h and 2.9 on 4h. Part of that is
+sampling noise: a perfectly calibrated model would still show about 1.4, 1.6
+and 2.2 points with this many calls. What is left sits at the extremes. At its
+most confident the 1h model said 58.7% and 51.9% happened, outside that tenth's
+95% interval, so its strongest calls are overconfident and are better read as
+closer to even. On 4h both extremes stay inside their intervals. The Forecast
+view draws this as a reliability chart under each model card.
+
+**Recalibration, tested rather than assumed.** Every training run fits an
+isotonic map of the stated chance on the earlier test windows and applies it to
+the later ones, which it never saw. The map is kept only if it lowers both the
+log loss and the calibration gap there. On the current models it does neither
+on 15m and 1h (1h's gap goes from 2.8 to 3.6 points) and only the log loss, by
+0.0004, on 4h, so all three keep their own chances. The test runs again at
+every monthly retrain, and the model card shows its result.
 
 ### Why not an LSTM
 
@@ -172,9 +182,11 @@ trained on. It has to pass the gate in [`release.py`](release.py):
 The ones that pass, and the test suite run against them, become a pull request
 with the scores in its description. Nothing goes live until it is merged. A
 merged model starts a fresh track record under its new version, so the old
-model's record never gets mixed with the new one's. Which version and file are
-live is data, not code: [`models/registry.json`](models/registry.json), read on
-every run, so the dashboard switches without a restart.
+model's record never gets mixed with the new one's. The replaced version is
+listed under `retired` and its record stays public, frozen, under **Earlier
+models** in the Track record section. Which version and file are live is data,
+not code: [`models/registry.json`](models/registry.json), read on every run, so
+the dashboard switches without a restart.
 
 One-time setup: *Settings → Actions → General → Workflow permissions*, tick
 **Allow GitHub Actions to create and approve pull requests**.
@@ -208,12 +220,14 @@ The dashboard has six views.
   cherry-picked. It reports the hit rate with a 95% Wilson interval against
   the base rate (beating a coin flip is easy when the market trends), the
   high-conviction calls, how often the close lands inside the 80% range, and
-  skill against a no-change baseline.
+  skill against a no-change baseline. Models replaced by a retrain keep their
+  records, listed under Earlier models.
 - **Model card**: the walk-forward results per test window, a reliability
-  chart (does a stated 55% close higher 55% of the time?), and a reminder once
-  the model is old enough to need retraining.
+  chart (does a stated 55% close higher 55% of the time?) next to the gap
+  chance alone would produce, the result of the isotonic recalibration test,
+  and a reminder once the model is old enough to need retraining.
 - **Every timeframe side by side**: tested hit rate, high-conviction calls,
-  calibration gap and the live record for 15m, 1h and 4h in one table.
+  calibration gap against chance and the live record for 15m, 1h and 4h in one table.
 - **TradingView drill-down** — opt-in embed for manual trendline / Fibonacci
   annotation (lazy-mounted so it doesn't slow first paint).
 - **Telegram alerts** — high-conviction calls and a daily brief from the

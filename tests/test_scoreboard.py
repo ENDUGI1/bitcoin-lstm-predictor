@@ -34,6 +34,7 @@ def test_row_joins_testing_scores_and_the_live_record():
     assert row.tested["n"] == 200 and row.tested["hit_rate"] == pytest.approx(0.53)
     assert row.lean["hit_rate"] == 0.54
     assert row.calibration_gap == pytest.approx(0.01)
+    assert 0 < row.chance_gap < 0.1                       # 50 calls a bin: a few points of pure noise
     assert (row.live.n, row.live.hits) == (3, 2) and row.live.lean_n == 3
     assert row.live.verdict is Verdict.UNPROVEN
 
@@ -41,10 +42,10 @@ def test_row_joins_testing_scores_and_the_live_record():
 def test_row_without_a_model_or_closes_is_empty_but_valid():
     row = scoreboard.score_row(timeframes.get("4h"), None, [])
 
-    assert (row.tested, row.lean, row.calibration_gap, row.live) == (None, None, None, None)
+    assert (row.tested, row.lean, row.calibration_gap, row.chance_gap, row.live) == (None,) * 5
 
 
 def test_models_trained_before_calibration_existed_have_no_gap():
     row = scoreboard.score_row(timeframes.get("15m"), model(walk_forward=[FOLD]), [])
 
-    assert row.calibration_gap is None and row.tested is not None
+    assert row.calibration_gap is None and row.chance_gap is None and row.tested is not None

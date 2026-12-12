@@ -60,6 +60,10 @@ TRACK_RECORD_FALLBACK_PATH = "prediction_log.json"
 TRACK_RECORD_WINDOW = 500   # most recent forecasts the statistics cover
 TRACK_RECORD_TTL = 60       # seconds between verification passes per server
 TRACK_RECORD_TABLE_ROWS = 12
+# Models a retrain replaced: their records no longer grow, so a long cache is fine.
+ARCHIVE_WINDOW = 20_000     # forecasts read per retired model (about seven months of 15m candles)
+ARCHIVE_MODELS = 6          # most recent retired versions listed per timeframe
+ARCHIVE_TTL = 3600
 
 # ==================== VISUALIZATION ====================
 # Chart Configuration

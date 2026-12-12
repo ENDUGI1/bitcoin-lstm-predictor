@@ -86,3 +86,28 @@ def test_a_version_without_a_number_cannot_be_bumped():
 
     with pytest.raises(ValueError, match="no version number"):
         timeframes.next_release(tf)
+
+
+# ---------- retired versions ----------
+
+def test_a_release_keeps_every_earlier_version_listed_newest_first():
+    v1 = {k: {"version": f"gbm-q-v1-{k}", "artifact": f"models/forecaster_{k}_v1.joblib"} for k in ("15m", "1h", "4h")}
+    tf = timeframes.build(v1)[1]
+    assert tf.retired == ()
+
+    v2 = {**v1, "1h": timeframes.release_entry(tf, *timeframes.next_release(tf))}
+    tf2 = timeframes.build(v2)[1]
+    v3 = {**v2, "1h": timeframes.release_entry(tf2, *timeframes.next_release(tf2))}
+    tf3 = timeframes.build(v3)[1]
+
+    assert tf3.version == "gbm-q-v3-1h" and tf3.artifact == "models/forecaster_1h_v3.joblib"
+    assert tf3.retired == ("gbm-q-v2-1h", "gbm-q-v1-1h")
+
+
+def test_registry_with_retired_versions_round_trips(tmp_path):
+    path = tmp_path / "registry.json"
+    registry = {"1h": {"version": "gbm-q-v2-1h", "artifact": "a_v2.joblib", "retired": ["gbm-q-v1-1h"]}}
+
+    timeframes.save_registry(registry, str(path))
+
+    assert timeframes.load_registry(str(path)) == registry

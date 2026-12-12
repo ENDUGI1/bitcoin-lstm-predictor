@@ -7,6 +7,8 @@ Which model is live, its version (the track-record key) and its file, is data,
 not code: ``models/registry.json``. A release (``scripts/train_forecaster.py
 --release``) bumps the version, writes the new file and updates the registry,
 so a retrained model starts a fresh record instead of inheriting the old one's.
+The versions it replaced stay listed under ``retired``, newest first, so their
+records remain public.
 
 How each is trained:
 
@@ -38,6 +40,7 @@ class Timeframe:
     train_start: str                 # first training candle (UTC date)
     fold_days: int                   # length of each walk-forward test window
     min_samples_leaf: int
+    retired: tuple[str, ...] = ()    # versions this timeframe ran before, newest first
 
     @property
     def candle(self) -> timedelta:
@@ -75,7 +78,8 @@ def build(registry: Mapping[str, Mapping]) -> tuple[Timeframe, ...]:
     missing = [s.key for s in _SPECS if s.key not in registry]
     if missing:
         raise ValueError(f"model registry has no entry for {missing}")
-    return tuple(replace(s, version=registry[s.key]["version"], artifact=registry[s.key]["artifact"])
+    return tuple(replace(s, version=registry[s.key]["version"], artifact=registry[s.key]["artifact"],
+                         retired=tuple(registry[s.key].get("retired", ())))
                  for s in _SPECS)
 
 
@@ -85,6 +89,11 @@ def _bump(text: str, pattern: str) -> str:
         raise ValueError(f"no version number in {text!r}")
     start, end = match.span(1)
     return f"{text[:start]}{int(match.group(1)) + 1}{text[end:]}"
+
+
+def release_entry(tf: Timeframe, version: str, artifact: str) -> dict:
+    """The registry entry that makes a new model live and keeps the old one's record listed."""
+    return {"version": version, "artifact": artifact, "retired": [tf.version, *tf.retired]}
 
 
 def next_release(tf: Timeframe) -> tuple[str, str]:

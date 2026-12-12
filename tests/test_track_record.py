@@ -391,3 +391,52 @@ def test_make_store_prefers_supabase_when_configured(tmp_path):
                       tr.SupabaseStore)
     assert isinstance(tr.make_store({}, fallback), tr.JsonFileStore)
     assert isinstance(tr.make_store({"supabase": {"url": ""}}, fallback), tr.JsonFileStore)
+
+
+class PagedSession:
+    """PostgREST with a row cap: serves ``rows`` by offset and limit, at most ``cap`` at a time."""
+    def __init__(self, rows, cap):
+        self.rows, self.cap, self.calls = rows, cap, []
+
+    def request(self, method, url, params, json, headers, timeout):
+        self.calls.append(params)
+        start, size = int(params["offset"]), min(int(params["limit"]), self.cap)
+        return FakeResponse(self.rows[start:start + size])
+
+
+def test_supabase_recent_pages_past_the_servers_row_cap():
+    rows = [forecast(T0 - i * tr.CANDLE).to_record() for i in range(2500)]     # newest first
+    session = PagedSession(rows, cap=tr.SupabaseStore.PAGE)
+    store = tr.SupabaseStore("https://proj.supabase.co", "k", session=session)
+
+    got = store.recent("v1", 2200)
+
+    assert len(got) == 2200 and got[0].target_time == T0 and got[-1].target_time == T0 - 2199 * tr.CANDLE
+    assert [(c["offset"], c["limit"]) for c in session.calls] == [("0", "1000"), ("1000", "1000"), ("2000", "200")]
+
+
+def test_supabase_recent_stops_at_the_last_page_and_keeps_small_limits_to_one_request():
+    session = PagedSession([forecast(T0 - i * tr.CANDLE).to_record() for i in range(30)], cap=1000)
+    store = tr.SupabaseStore("https://proj.supabase.co", "k", session=session)
+
+    assert len(store.recent("v1", 5000)) == 30 and len(session.calls) == 1
+    assert len(store.recent("v1", 10)) == 10 and session.calls[-1]["limit"] == "10"
+
+
+# ---------- archive ----------
+
+def test_an_archived_model_reports_its_scored_period_and_record():
+    record = [forecast(T0 + 2 * tr.CANDLE),                                   # still pending
+              forecast(T0 + tr.CANDLE, predicted=99, actual=98),               # right
+              forecast(T0, predicted=101, actual=99)]                          # wrong
+
+    entry = tr.archived("gbm-q-v1", record)
+
+    assert (entry.version, entry.first, entry.last) == ("gbm-q-v1", T0, T0 + tr.CANDLE)
+    assert (entry.stats.n, entry.stats.hits) == (2, 1)
+
+
+def test_an_archived_model_without_scored_closes_has_no_stats():
+    entry = tr.archived("gbm-q-v1", [forecast(T0)])
+
+    assert entry.stats is None and entry.first is None and entry.last is None

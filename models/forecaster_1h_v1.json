@@ -199,5 +199,17 @@
         0.5568
       ]
     }
-  ]
+  ],
+  "recalibration": {
+    "n": 4319,
+    "raw": {
+      "log_loss": 0.69348,
+      "gap": 0.02791
+    },
+    "isotonic": {
+      "log_loss": 0.69683,
+      "gap": 0.03603
+    },
+    "applied": false
+  }
 }
