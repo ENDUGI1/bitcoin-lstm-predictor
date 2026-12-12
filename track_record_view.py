@@ -281,7 +281,8 @@ def render_scoreboard(rows: Sequence["ScoreRow"], selected: str) -> None:
         "<em>Tested</em> is the walk-forward windows each model never trained on. <em>Live</em> counts "
         "forecasts logged before their close and scored after it, since each model went live. With few "
         "closes the uncertainty is wide, so the verdict stays <em>not proven</em> until the 95% interval "
-        "clears the base rate. The highlighted row is the timeframe shown above."))
+        f"clears the base rate, and no verdict is given before {tr.MIN_CLOSES_FOR_VERDICT} closes. "
+        "The highlighted row is the timeframe shown above."))
 
 
 def render(record: list[tr.Prediction], error: str | None, table_rows: int,

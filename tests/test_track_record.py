@@ -85,6 +85,8 @@ def test_summarize_hand_checked_example():
     (700, 1000, tr.Verdict.EDGE),
     (300, 1000, tr.Verdict.BELOW_BASE),
     (6, 10, tr.Verdict.UNPROVEN),            # 60% looks good, but 10 calls prove nothing
+    (0, 1, tr.Verdict.UNPROVEN),             # one miss against a 100% "base rate" of one close
+    (0, 20, tr.Verdict.UNPROVEN),            # too few closes for any verdict, even a damning one
 ])
 def test_verdict_uses_the_interval_not_the_point_estimate(hits, n, verdict):
     record = []

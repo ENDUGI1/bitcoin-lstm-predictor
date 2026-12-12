@@ -38,6 +38,10 @@ logger = logging.getLogger(__name__)
 CANDLE = timedelta(minutes=15)
 HTTP_TIMEOUT = 8
 BINANCE_KLINE_LIMIT = 1000
+# The base rate comes from the same closes it is compared with, and on a handful
+# of them it is inflated by construction: after one close, the side that happened
+# is 100% of the sample. Below this many closes no verdict is given either way.
+MIN_CLOSES_FOR_VERDICT = 30
 
 
 def to_utc(ts) -> datetime:
@@ -423,6 +427,8 @@ class TrackStats:
 
     @property
     def verdict(self) -> Verdict:
+        if self.n < MIN_CLOSES_FOR_VERDICT:
+            return Verdict.UNPROVEN
         lo, hi = self.hit_rate_ci
         if lo > self.majority_rate:
             return Verdict.EDGE
