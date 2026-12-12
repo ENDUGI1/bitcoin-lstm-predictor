@@ -1,0 +1,67 @@
+name: forecast
+
+# Logs every 15-minute forecast to the track record, scores past ones and
+# sends Telegram alerts, whether or not anyone has the dashboard open.
+# GitHub may delay or skip scheduled runs under load; a skipped run only
+# leaves a gap in the record. GitHub also pauses schedules after 60 days
+# without repository activity (it emails first; re-enable under Actions).
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # log, score, alert on high-conviction calls
+    - cron: "3 0 * * *"      # ... plus the daily brief (00:03 UTC = 07:03 WIB)
+  workflow_dispatch:
+    inputs:
+      brief:
+        description: Also send the daily brief
+        type: boolean
+        default: false
+
+concurrency:
+  group: forecast            # one run at a time; a late run waits instead of racing
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      # Until the Supabase secrets are added, runs pass quietly instead of
+      # failing (and emailing) every 15 minutes. A wrong secret still fails.
+      - name: Check configuration
+        id: setup
+        run: |
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Add the SUPABASE_URL and SUPABASE_KEY repository secrets to start logging."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.setup.outputs.ready == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.setup.outputs.ready == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # Only what the job imports, at the versions pinned in requirements.txt,
+      # which the model artifact needs to load.
+      - name: Install dependencies
+        if: steps.setup.outputs.ready == 'true'
+        run: pip install -c requirements.txt numpy pandas scikit-learn joblib requests
+
+      - name: Run forecast job
+        if: steps.setup.outputs.ready == 'true'
+        env:
+          BRIEF: ${{ github.event.schedule == '3 0 * * *' || inputs.brief == true }}
+        run: python scripts/run_forecast_job.py $([ "$BRIEF" = "true" ] && echo --brief)

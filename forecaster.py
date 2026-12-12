@@ -338,6 +338,22 @@ def download_klines(base_url: str, start: datetime, symbol: str = "BTCUSDT",
     return klines_frame(rows, now_ms)
 
 
+def recent_klines(base_url: str, symbol: str = "BTCUSDT", limit: int = 1000,
+                  session=None) -> tuple[pd.DataFrame, datetime]:
+    """The latest ``limit`` candles (the forming one included) and when they were requested.
+
+    Pass the request time to ``Forecaster.predict``: judging which candles are
+    finished by the clock *after* a slow response could treat the forming
+    candle as closed.
+    """
+    http = session or requests
+    requested_at = datetime.now(timezone.utc)
+    r = http.get(f"{base_url}/api/v3/klines", timeout=15, params={
+        "symbol": symbol, "interval": "15m", "limit": limit})
+    r.raise_for_status()
+    return klines_frame(r.json()), requested_at
+
+
 def klines_frame(rows: list, now_ms: int | None = None) -> pd.DataFrame:
     """Binance kline rows → frame indexed by UTC open time; forming candle dropped if now given."""
     cols = ["open_time", "Open", "High", "Low", "Close", "Volume", "close_time",

@@ -113,4 +113,5 @@ APP_SUBTITLE = ("Probabilistic 15-minute forecast with a public track record, pl
                 "liquidity, macro and risk tools for Bitcoin, in one dashboard.")
 AUTHOR_NAME = "Ahmad Nur Fauzan"
 REPO_URL = "https://github.com/ENDUGI1/bitcoin-lstm-predictor"
+APP_URL = "https://btc-predict-lstm-057.streamlit.app/"
 COPYRIGHT_START_YEAR = 2025

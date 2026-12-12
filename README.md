@@ -97,15 +97,51 @@ build_features  (28 features, the same code as training)
         └─►  quantile models    ─►  10th / 50th / 90th percentile
         │
         ▼
-forecast card  ─►  logged to Supabase  ─►  scored after the close
+forecast  ─►  logged to Supabase  ─►  scored after the close  ─►  Telegram
 ```
 
 A forecast uses finished candles only, so it is the same for every visitor
-during a candle. It is logged automatically against the close it targets (the
-candle forming at the time) and scored against Binance's real close once that
-candle finishes. Forecasts live in Supabase Postgres, so the track record
-survives restarts and redeploys. If Binance is unreachable, prices fall back to
-Yahoo Finance and the forecast pauses, because Yahoo has no order-flow data.
+during a candle. It is logged against the close it targets (the candle forming
+at the time) and scored against Binance's real close once that candle finishes.
+Forecasts live in Supabase Postgres, so the track record survives restarts and
+redeploys. If Binance is unreachable, prices fall back to Yahoo Finance and the
+forecast pauses, because Yahoo has no order-flow data.
+
+### Always on
+
+Streamlit Cloud puts idle apps to sleep, so the dashboard alone would only log
+forecasts while someone has it open. A scheduled GitHub Actions workflow
+([`forecast.yml`](.github/workflows/forecast.yml)) runs
+[`scripts/run_forecast_job.py`](scripts/run_forecast_job.py) every 15 minutes
+instead. Each run:
+
+1. logs the forecast for the forming candle,
+2. scores every forecast whose close has passed,
+3. sends a Telegram alert for a high-conviction call, and
+4. once a day (00:03 UTC) sends a brief: price, the next forecast, the last
+   24 hours of the track record, high-impact US releases and the next FOMC
+   decision.
+
+Every step is safe to repeat. Only the first forecast per candle is stored,
+and only the run that stored it sends the alert, so overlapping or late runs
+never double up. GitHub sometimes delays or skips scheduled runs; that leaves
+gaps, and since the gaps depend on GitHub's load rather than on the market,
+they can't flatter the record. The dashboard still logs forecasts too, so the
+two cover for each other.
+
+Setup: add these repository secrets under *Settings → Secrets and variables →
+Actions*, then start the workflow once from the *Actions* tab.
+
+| Secret | Value |
+|---|---|
+| `SUPABASE_URL` | Supabase project URL |
+| `SUPABASE_KEY` | Supabase **publishable** key |
+| `TELEGRAM_BOT_TOKEN` | optional: token from @BotFather |
+| `TELEGRAM_CHAT_ID` | optional: the chat that receives alerts and the brief |
+
+GitHub pauses scheduled workflows after 60 days without repository activity
+and emails a warning first; re-enable it from the *Actions* tab. Scheduled
+runs are free on public repositories.
 
 ## Features
 
@@ -129,8 +165,9 @@ The dashboard has five views.
   once the model is old enough to need retraining.
 - **TradingView drill-down** — opt-in embed for manual trendline / Fibonacci
   annotation (lazy-mounted so it doesn't slow first paint).
-- **Telegram alerts** — optional bot integration for RSI threshold, MACD
-  crossover, and a message for each new forecast.
+- **Telegram alerts** — high-conviction calls and a daily brief from the
+  scheduled job, plus optional in-app alerts for RSI thresholds, MACD
+  crossovers and each new forecast.
 
 **Market pulse**
 - **Market temperature** — sentiment, valuation, leverage, and trend blended
@@ -185,8 +222,9 @@ two typefaces, strict 4/8 pt grid, WCAG AA contrast, full
 | Context data | OKX · Hyperliquid · Bybit · CoinMetrics community API · alternative.me — all public, no API keys |
 | Macro data | FRED · federalreserve.gov · CME Fed funds futures (via Yahoo Finance) · ForexFactory weekly calendar · RSS from the Fed, Cointelegraph, Decrypt, The Block, Bitcoin Magazine — all public, no API keys |
 | Persistence | Supabase Postgres via its REST API, behind row-level security. Local JSON file when not configured |
+| Scheduling | GitHub Actions cron, every 15 minutes |
 | Testing | pytest · GitHub Actions |
-| Optional | Telegram Bot API for alerts |
+| Notifications | Telegram Bot API (alerts and the daily brief) |
 
 Every dependency is pinned in `requirements.txt`. The model is a pickle, so
 it only loads under the scikit-learn, joblib and NumPy versions it was trained
@@ -233,6 +271,13 @@ Binance):
 python scripts/train_forecaster.py
 ```
 
+To try the scheduled job locally without touching the database or Telegram
+(it prints the messages instead):
+
+```bash
+python scripts/run_forecast_job.py --dry-run --brief
+```
+
 It runs the walk-forward test, trains the final model on everything, and
 writes `models/forecaster_v1.joblib` with its model card. Patterns in 15-minute
 returns fade, so retrain roughly monthly; the dashboard reminds you after 30
@@ -254,6 +299,9 @@ workarounds:
 ├── app.py                            # Streamlit entry point: forecast view, sidebar, view switcher
 ├── forecaster.py                     # Features, model, walk-forward evaluation — no UI
 ├── forecast_view.py                  # Forecast card + model card — rendering only
+├── forecast_job.py                   # Scheduled job: log, score, alert, daily brief — no UI
+├── briefing.py                       # Telegram alert and daily brief text — pure functions
+├── telegram_client.py                # Telegram Bot API transport
 ├── market_intel.py                   # Market data + maths (fetchers, indicators, stats, models) — no UI
 ├── intel_views.py                    # Market pulse, Liquidity, Toolkit views — rendering only
 ├── track_record.py                   # Forecast storage, verification against real closes, statistics — no UI
@@ -264,12 +312,14 @@ workarounds:
 ├── config.py                         # Model + app parameters
 ├── models/                           # Trained forecaster (.joblib) + its model card (.json)
 ├── scripts/train_forecaster.py       # Reproducible training and walk-forward evaluation
+├── scripts/run_forecast_job.py       # Runs the scheduled job (GitHub Actions entry point)
 ├── supabase/migrations/              # Track record schema + row-level security policies
 ├── requirements.txt                  # Pinned runtime dependencies
 ├── requirements-dev.txt              # + test tooling
 ├── pytest.ini
 ├── tests/                            # Offline unit tests + shipped-model checks
 ├── .github/workflows/tests.yml       # CI: install pinned deps, compile, test
+├── .github/workflows/forecast.yml    # Every 15 min: log, score, alert; daily brief
 └── .streamlit/
     ├── config.toml                   # Streamlit theme + server config
     └── secrets.toml.example          # Shape of the Supabase secrets

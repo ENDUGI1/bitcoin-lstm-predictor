@@ -23,6 +23,8 @@ import track_record_view
 import macro_view
 import forecaster as fc
 import forecast_view
+import briefing
+import telegram_client
 
 VIEWS = ["Forecast", "Market pulse", "Liquidity", "Toolkit", "Macro"]
 CHART_OVERLAYS = ["EMA 21", "EMA 55", "EMA 200", "Bollinger 20·2", "VWAP"]
@@ -95,14 +97,24 @@ def inject_custom_css():
 inject_custom_css()
 
 # ==================== TRACK RECORD ====================
-@st.cache_resource(show_spinner=False)
 def get_prediction_store() -> tr.PredictionStore:
-    """Supabase when its secrets are configured, a local JSON file otherwise."""
+    """Supabase when its secrets are configured, a local JSON file otherwise.
+
+    The secrets are re-read on every run and the store is cached per setting,
+    so secrets edited in Streamlit Cloud take effect without a reboot.
+    """
     try:
-        secrets = st.secrets.to_dict()
+        section = dict(st.secrets.get("supabase") or {})
     except FileNotFoundError:          # no secrets.toml, i.e. local development
-        secrets = {}
-    return tr.make_store(secrets, config.TRACK_RECORD_FALLBACK_PATH)
+        section = {}
+    return _store_for(section.get("url", ""), section.get("key", ""))
+
+
+@st.cache_resource(show_spinner=False, max_entries=2)
+def _store_for(url: str, key: str) -> tr.PredictionStore:
+    store = tr.make_store({"supabase": {"url": url, "key": key}}, config.TRACK_RECORD_FALLBACK_PATH)
+    logger.info(f"Track record store: {store.label}")
+    return store
 
 
 def _binance_closes(targets):
@@ -173,21 +185,8 @@ def send_forecast_alert(forecast: fc.Forecast) -> None:
     chat_id = st.session_state.get('telegram_chat_id', '')
     if not (bot_token and chat_id) or st.session_state.get('alerted_target') == forecast.target_time:
         return
-    lean = {"up": "Leans higher", "down": "Leans lower", None: "No lean (coin-flip zone)"}
-    base_close = forecast.base_time + fc.CANDLE
-    message = f"""
-<b>BTC 15M FORECAST · {forecast.target_time:%H:%M} UTC close</b>
-
-Chance of a higher close: {forecast.p_up:.1%}
-Signal: {lean[forecast.lean]}
-
-From: ${forecast.base_price:,.2f} ({base_close:%H:%M} UTC close)
-80% range: ${forecast.low:,.0f} – ${forecast.high:,.0f}
-Median: ${forecast.median:,.0f}
-
-For reference only, not financial advice.
-"""
-    sent, _ = send_telegram_message(bot_token, chat_id, message)
+    message = briefing.forecast_alert(forecast, config.APP_URL)
+    sent, _ = telegram_client.send_message(bot_token, chat_id, message)
     if sent:
         st.session_state['alerted_target'] = forecast.target_time
 
@@ -361,33 +360,6 @@ def calculate_technical_indicators(df):
     return df_features
 
 # ==================== TELEGRAM ALERT SYSTEM ====================
-def send_telegram_message(bot_token, chat_id, message):
-    """Send message via Telegram Bot API"""
-    if not bot_token or not chat_id:
-        logger.warning("Telegram credentials not set")
-        return False, "Bot Token or Chat ID not configured"
-    
-    try:
-        import requests
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": message,
-            "parse_mode": "HTML"
-        }
-        response = requests.post(url, data=payload, timeout=5)
-        
-        if response.status_code == 200:
-            logger.info(f"Telegram message sent successfully to {chat_id}")
-            return True, "Message sent!"
-        else:
-            logger.error(f"Telegram API error: {response.text}")
-            return False, f"API Error: {response.status_code}"
-            
-    except Exception as e:
-        logger.error(f"Failed to send Telegram message: {str(e)}")
-        return False, str(e)
-
 def check_and_send_alerts(bot_token, chat_id, rsi_val, macd_val, signal_val, current_price, alert_settings):
     """Check conditions and send alerts if triggered"""
     if not bot_token or not chat_id:
@@ -407,7 +379,7 @@ def check_and_send_alerts(bot_token, chat_id, rsi_val, macd_val, signal_val, cur
 
  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC
 """
-        success, _ = send_telegram_message(bot_token, chat_id, message)
+        success, _ = telegram_client.send_message(bot_token, chat_id, message)
         if success:
             alerts_sent.append("RSI Overbought")
     
@@ -423,7 +395,7 @@ def check_and_send_alerts(bot_token, chat_id, rsi_val, macd_val, signal_val, cur
 
  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC
 """
-        success, _ = send_telegram_message(bot_token, chat_id, message)
+        success, _ = telegram_client.send_message(bot_token, chat_id, message)
         if success:
             alerts_sent.append("RSI Oversold")
     
@@ -445,7 +417,7 @@ def check_and_send_alerts(bot_token, chat_id, rsi_val, macd_val, signal_val, cur
 
  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC
 """
-            success, _ = send_telegram_message(bot_token, chat_id, message)
+            success, _ = telegram_client.send_message(bot_token, chat_id, message)
             if success:
                 alerts_sent.append("MACD Signal")
     
@@ -794,7 +766,7 @@ You will receive alerts here.
 
 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC
 """
-                    success, msg = send_telegram_message(bot_token, chat_id, test_msg)
+                    success, msg = telegram_client.send_message(bot_token, chat_id, test_msg)
                     if success:
                         st.success("Test message sent. Check your Telegram.")
                     else:
