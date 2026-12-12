@@ -62,3 +62,6 @@ skills-lock.json
 
 # Test runner cache
 .pytest_cache/
+
+# Local track record (production uses Supabase)
+prediction_log.json

@@ -1,17 +1,15 @@
 # ==================== CONFIGURATION FILE ====================
-# Bitcoin LSTM Prediction Dashboard
+# Bitcoin 15-minute forecaster dashboard
 # Author: Ahmad Nur Fauzan
 # ============================================================
 
-# ==================== MODEL PARAMETERS ====================
-# LSTM Model Configuration
-SEQUENCE_LENGTH = 60  # Number of candles used for prediction
-PREDICTION_HORIZON_MINUTES = 15  # Prediction timeframe in minutes
-
-# Model Files (4 Features: Close, RSI, MACD, Signal)
-MODEL_PATH = "model_bitcoin_v1_4features.keras"
-SCALER_PATH = "scaler_bitcoin_v1.pkl"
-MODEL_FEATURES = 4
+# ==================== FORECASTER ====================
+# scripts/train_forecaster.py writes the artifact and its model card (.json).
+# The version is also the track-record key: bump it whenever the features or
+# training change, so a new model starts a fresh record instead of inheriting one.
+FORECASTER_VERSION = "gbm-q-v1"
+FORECASTER_PATH = "models/forecaster_v1.joblib"
+FORECASTER_STALE_DAYS = 30   # the model card asks for a retrain after this
 
 # ==================== TECHNICAL INDICATORS ====================
 # RSI Configuration
@@ -40,7 +38,9 @@ DATA_SOURCE = "binance"  # Options: "binance", "yfinance"
 BINANCE_BASE_URL = "https://data-api.binance.vision"  # Alternative endpoint that works from US
 BINANCE_SYMBOL = "BTCUSDT"
 BINANCE_INTERVAL = "15m"  # Match with DATA_INTERVAL
-BINANCE_LIMIT = 500  # Number of candles to fetch (max 1000)
+# 1000 (the per-request maximum) so the forecaster's EMA-200 feature matches
+# training within ~1%; with 500 it can be off by more than 100%.
+BINANCE_LIMIT = 1000
 
 # ==================== TRADINGVIEW WIDGET ====================
 # Interactive chart widget settings
@@ -53,13 +53,14 @@ TRADINGVIEW_ALLOW_SYMBOL_CHANGE = False
 # Cache TTL (Time To Live) in seconds
 CACHE_TTL_DATA = 60  # 1 minute for live data
 CACHE_TTL_INDICATORS = 300  # 5 minutes for calculated indicators
-CACHE_TTL_MODEL = None  # No expiry for model (loaded once)
 
-# ==================== VALIDATION ====================
-# Data Validation Parameters
-MIN_DATA_ROWS = 60  # Minimum rows required for prediction
-MIN_PRICE_USD = 100  # Minimum reasonable BTC price
-MAX_PRICE_USD = 1000000  # Maximum reasonable BTC price
+# ==================== TRACK RECORD ====================
+# Production stores forecasts in Supabase (``[supabase] url/key`` in Streamlit
+# secrets). Without those secrets they go to this local file instead.
+TRACK_RECORD_FALLBACK_PATH = "prediction_log.json"
+TRACK_RECORD_WINDOW = 500   # most recent forecasts the statistics cover
+TRACK_RECORD_TTL = 60       # seconds between verification passes per server
+TRACK_RECORD_TABLE_ROWS = 12
 
 # ==================== VISUALIZATION ====================
 # Chart Configuration
@@ -86,18 +87,6 @@ COLOR_SUCCESS   = COLOR_UP
 COLOR_DANGER    = COLOR_DOWN
 COLOR_WARNING   = COLOR_WARNING_NEW
 
-# ==================== CONFIDENCE SCORING ====================
-# Confidence Calculation Parameters
-CONFIDENCE_BASE = 50  # Base confidence score
-CONFIDENCE_TREND_WEIGHT = 30  # Weight for trend consistency
-CONFIDENCE_VOLATILITY_WEIGHT = 20  # Weight for volatility penalty
-CONFIDENCE_MIN = 40  # Minimum confidence score
-CONFIDENCE_MAX = 90  # Maximum confidence score
-
-# Confidence Thresholds
-CONFIDENCE_HIGH_THRESHOLD = 70  # High confidence threshold
-CONFIDENCE_MEDIUM_THRESHOLD = 55  # Medium confidence threshold
-
 # ==================== LOGGING ====================
 # Logging Configuration
 LOG_LEVEL = "INFO"  # Logging level: DEBUG, INFO, WARNING, ERROR, CRITICAL
@@ -113,15 +102,15 @@ TELEGRAM_CHAT_ID = ""  # Set via sidebar (keep empty for security)
 ALERT_RSI_OVERBOUGHT = 70  # RSI threshold for overbought alert
 ALERT_RSI_OVERSOLD = 30  # RSI threshold for oversold alert
 ALERT_MACD_CROSSOVER_ENABLED = True  # Enable MACD crossover detection
-ALERT_PREDICTION_ENABLED = True  # Send alert after prediction
 
 # Alert Cooldown (prevent spam)
 ALERT_COOLDOWN_SECONDS = 300  # 5 minutes cooldown between same alert type
 
 # ==================== APP METADATA ====================
 # Application Information
-APP_TITLE = "BTC LSTM Predictor (RSI & MACD)"
-APP_SUBTITLE = "LSTM forecast, market regime, liquidity and risk tools for Bitcoin, in one dashboard."
+APP_TITLE = "BTC 15-Minute Forecaster"
+APP_SUBTITLE = ("Probabilistic 15-minute forecast with a public track record, plus market regime, "
+                "liquidity, macro and risk tools for Bitcoin, in one dashboard.")
 AUTHOR_NAME = "Ahmad Nur Fauzan"
 REPO_URL = "https://github.com/ENDUGI1/bitcoin-lstm-predictor"
 COPYRIGHT_START_YEAR = 2025

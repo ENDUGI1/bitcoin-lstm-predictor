@@ -1,21 +1,22 @@
 # Bitcoin Intraday Forecast
 
-A stacked LSTM that projects Bitcoin's next 15-minute close from RSI and MACD
-features, surrounded by the market context a trader checks every day:
-sentiment, on-chain valuation, derivatives positioning, liquidity, and risk
-tools. Shipped as a Streamlit dashboard with live data, tracked forecasts, and
-a historical backtesting engine.
+A probabilistic forecaster for Bitcoin's next 15-minute close. Gradient-boosted
+trees read price, volatility and Binance order flow. Instead of one price, they
+give the chance the close finishes higher and the range it will likely land in.
+Every forecast goes into a public track record that can't be edited. Around it
+sits the market context a trader checks every day: sentiment, on-chain
+valuation, derivatives positioning, liquidity, macro and risk tools. Shipped as
+a Streamlit dashboard with live data.
 
 **[Live demo](https://btc-predict-lstm-057.streamlit.app/)**
 &nbsp;·&nbsp;
-**[Training notebook (Colab)](https://colab.research.google.com/drive/1-M-irrfB0srhtwqKLY9F_n3gtY1FKn80?usp=sharing)**
+**[Training script](./scripts/train_forecaster.py)**
 &nbsp;·&nbsp;
-**[Dataset (Kaggle)](https://www.kaggle.com/datasets/mczielinski/bitcoin-historical-data)**
+**[Model card](./models/forecaster_v1.json)**
 
 <!--
   Drop a hero screenshot of the dashboard at `docs/hero.png` to render it here.
-  Recommended size: 1600×900, dark background, taken from Edge or Firefox after
-  running a prediction so the LSTM forecast card is populated.
+  Recommended size: 1600×900, dark background, taken from Edge or Firefox.
 -->
 <!-- ![Dashboard](./docs/hero.png) -->
 
@@ -24,9 +25,9 @@ a historical backtesting engine.
 ## Overview
 
 Most ML crypto-prediction projects ship as Jupyter notebooks. This one is a
-running product: a single-page dashboard that pulls real-time BTC candles every
-15 minutes, feeds them through a trained LSTM, and renders the forecast next to
-the model's own running accuracy.
+running product: a single-page dashboard that pulls real-time BTC candles, runs
+them through the forecaster, and shows the forecast next to the model's own
+live accuracy, measured against honest baselines.
 
 The interface is built around a restrained, editorial design system called
 **Quiet Quant** (see `styles.py`). The goal is to look like a serious trading
@@ -36,53 +37,100 @@ tool — not a generic AI demo.
 
 | | |
 |---|---|
-| **Architecture** | Stacked LSTM, 60-timestep input sequences |
-| **Input features** | `Close`, `RSI (14)`, `MACD (12·26·9)`, `MACD signal` |
-| **Output** | Next 15-minute close price (single scalar) |
-| **Training data** | BTC/USD historical 1-minute candles (Kaggle), resampled to 15 minutes — coverage through ~Dec 2025 |
-| **Inference time** | ~1 second on commodity CPU |
+| **Model** | scikit-learn `HistGradientBoosting`: one classifier for the direction, three quantile regressors for the 10th, 50th and 90th percentile of the return |
+| **Inputs** | 28 features from finished candles: returns over 15 minutes to a day, volatility, candle range and body, RSI, MACD, distance from EMA 21/55/200, time of day, and Binance order flow (taker buy share, trade counts) |
+| **Output** | P(next close > last close), an 80% range, and a median |
+| **Training data** | Binance BTCUSDT 15-minute candles since June 2024 (~89,000) |
+| **Evaluation** | Walk-forward: each 30-day test window is predicted by a model trained only on data before it |
 
-RSI is computed with **Wilder's smoothing** so it matches `pandas_ta` exactly —
-the indicators produced live are bit-identical to those the model was trained
-on. This avoids a common source of train/serve skew in TA-based models.
+`build_features` is shared by training and the app, so the two can't drift
+apart. A test checks that the 1,000 candles the app fetches reproduce the
+training features.
+
+### Out-of-sample results
+
+Three 30-day windows, 8,631 forecasts, from September to December 2026:
+
+| | Result | What to compare it with |
+|---|---|---|
+| Direction hit rate | **52.2%** | 51.5%: always calling the side that happened more often |
+| High-conviction calls (top 20%) | **53.2%** (95% interval 50.9–55.6%) | 51.3% |
+| 80% range coverage | **80.1%** | 80%, which is what a calibrated range should hit |
+| Median vs "no change" | **+0.1%** less error | 0 |
+
+The ranges are well calibrated. The directional edge is small: the model beat
+the base rate in 2 of the 3 windows, and the interval for high-conviction
+calls still overlaps the base rate. Treat it as a possible edge, not a
+proven one, and one smaller than typical trading costs. A 15-minute close is close to a random
+walk, and a model that claims 60%+ on it usually has the future leaking into
+its features.
+
+### Why not an LSTM
+
+The dashboard started as a stacked LSTM (60 candles of Close, RSI and MACD in,
+one price out). On the same 90 days of candles it lost badly to the simplest
+possible baseline:
+
+| | Error per forecast | vs "no change" | Direction hit rate |
+|---|---|---|---|
+| No change: the price stays where it is | $116 | — | — |
+| LSTM v1 | $390 | 236% more error | 50.7% (49.6–51.7%) |
+| This forecaster, median | $116 | 0.1% less error | 52.2% (51.1–53.2%) |
+
+The LSTM's scaler was fitted on prices from $3,900 to $73,600, so small errors
+in scaled space became hundreds of dollars. Its forecasts moved $324 on
+average while the price moved $73, and the predicted move had no correlation
+with the real one (−0.004). Predicting a single price is the wrong target for
+this horizon. A calibrated probability and range are both more honest and more
+useful.
 
 ## Live pipeline
 
 ```
-Binance API (data-api.binance.vision)  ─┐
-                                         ├─►  DataFrame  ─►  RSI + MACD
-Yahoo Finance  (fallback)                ┘                       │
-                                                                 ▼
-                                                MinMaxScaler.transform
-                                                                 │
-                                                                 ▼
-                                                   LSTM.predict (60×4 → 1)
-                                                                 │
-                                                                 ▼
-                                                Plotly + custom HTML render
+Binance klines (data-api.binance.vision), last 1,000 candles
+OHLCV + trade count + taker buy volume
+        │  drop the candle still forming
+        ▼
+build_features  (28 features, the same code as training)
+        │
+        ├─►  classifier         ─►  P(close > last close)
+        └─►  quantile models    ─►  10th / 50th / 90th percentile
+        │
+        ▼
+forecast card  ─►  logged to Supabase  ─►  scored after the close
 ```
 
-Each forecast is persisted to `tracker_data.json` and matched against the
-actual close after 15 minutes, which produces a live MAE, RMSE, and
-directional accuracy that the sidebar surfaces in real time.
+A forecast uses finished candles only, so it is the same for every visitor
+during a candle. It is logged automatically against the close it targets (the
+candle forming at the time) and scored against Binance's real close once that
+candle finishes. Forecasts live in Supabase Postgres, so the track record
+survives restarts and redeploys. If Binance is unreachable, prices fall back to
+Yahoo Finance and the forecast pauses, because Yahoo has no order-flow data.
 
 ## Features
 
-The dashboard has four views.
+The dashboard has five views.
 
 **Forecast**
-- **Real-time forecast** — Binance primary, Yahoo Finance fallback if the
-  primary times out (6 s budget).
+- **Next-candle forecast**: the chance the next close finishes higher, an
+  80% range with the live price on it, and whether the call is high-conviction
+  or in the coin-flip zone, explained in plain language.
 - **Chart overlays** — EMA 21 / 55 / 200, Bollinger bands, and session VWAP.
-- **Performance tracker** — every forecast is verified after 15 minutes and
-  contributes to a running MAE / RMSE / directional accuracy chart.
-- **Backtest engine** — replay the model over an arbitrary historical date
-  range with vectorised batch inference (40-100× faster than the naive sliding
-  window).
+- **Event-risk warning**: flags a high-impact US release (CPI, payrolls, FOMC)
+  that lands within the forecast window, since the model only sees the market itself.
+- **Public track record**: every forecast is logged before its candle closes
+  and scored against the real close afterwards. Only the first forecast per
+  close counts, and none can be edited or deleted, so the record can't be
+  cherry-picked. It reports the hit rate with a 95% Wilson interval against
+  the base rate (beating a coin flip is easy when the market trends), the
+  high-conviction calls, how often the close lands inside the 80% range, and
+  skill against a no-change baseline.
+- **Model card**: the walk-forward results per test window, and a reminder
+  once the model is old enough to need retraining.
 - **TradingView drill-down** — opt-in embed for manual trendline / Fibonacci
   annotation (lazy-mounted so it doesn't slow first paint).
 - **Telegram alerts** — optional bot integration for RSI threshold, MACD
-  crossover, and prediction notifications.
+  crossover, and a message for each new forecast.
 
 **Market pulse**
 - **Market temperature** — sentiment, valuation, leverage, and trend blended
@@ -106,6 +154,18 @@ The dashboard has four views.
 - **Position-size calculator** — fixed-fractional risk, margin, estimated
   liquidation, and 1R / 2R / 3R targets.
 
+**Macro**
+- **Fed policy**: the current target range and EFFR, the next FOMC decision
+  with a countdown, and market-implied odds for it. The odds are computed from
+  30-day Fed funds futures with the CME FedWatch method, along with the policy
+  path the futures strip prices over the next 12 months.
+- **This week**: high and medium impact US releases with forecast, previous,
+  and a countdown to each.
+- **Headlines**: Bitcoin, Fed, and macro stories from the Federal Reserve and
+  crypto outlets, de-duplicated and tagged. Titles link to the source.
+- **FOMC and Bitcoin**: BTC's move in the 24 hours after every Fed decision
+  since 2021, compared with a normal day and split by cut, hold, and hike.
+
 Every data source degrades on its own: if a venue is unreachable or blocked in
 your region, its card says so and the rest of the page still renders.
 
@@ -117,19 +177,20 @@ two typefaces, strict 4/8 pt grid, WCAG AA contrast, full
 
 | Layer | Tools |
 |---|---|
-| Inference | TensorFlow 2.20 (Keras 3), scikit-learn 1.6 (`MinMaxScaler`) |
+| Model | scikit-learn 1.6 (`HistGradientBoostingClassifier`, quantile `HistGradientBoostingRegressor`) |
 | Numerical | NumPy, pandas |
 | UI | Streamlit 1.52 · custom CSS module (`styles.py`) |
 | Charts | Plotly 5.18 (custom Quiet Quant theme) |
 | Market data | Binance public REST API · Yahoo Finance (`yfinance`) fallback |
 | Context data | OKX · Hyperliquid · Bybit · CoinMetrics community API · alternative.me — all public, no API keys |
-| Persistence | JSON file (`tracker_data.json`) |
+| Macro data | FRED · federalreserve.gov · CME Fed funds futures (via Yahoo Finance) · ForexFactory weekly calendar · RSS from the Fed, Cointelegraph, Decrypt, The Block, Bitcoin Magazine — all public, no API keys |
+| Persistence | Supabase Postgres via its REST API, behind row-level security. Local JSON file when not configured |
 | Testing | pytest · GitHub Actions |
 | Optional | Telegram Bot API for alerts |
 
-Every dependency is pinned in `requirements.txt`. The model and scaler are
-version-sensitive artifacts, so upgrade deliberately: bump, run the tests,
-commit.
+Every dependency is pinned in `requirements.txt`. The model is a pickle, so
+it only loads under the scikit-learn, joblib and NumPy versions it was trained
+with: bump them deliberately, retrain, run the tests, commit.
 
 ## Quick start
 
@@ -150,12 +211,33 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-To run the tests (offline, about 15 s):
+Without configuration, forecasts are logged to a local `prediction_log.json`.
+To keep a permanent track record, create a Supabase project, apply
+`supabase/migrations/`, and copy `.streamlit/secrets.toml.example` to
+`.streamlit/secrets.toml` with your project URL and **publishable** key. On
+Streamlit Cloud, paste the same section into *App settings → Secrets*. The
+row-level security policies only let that key add forecasts and record each
+outcome once.
+
+To run the tests (offline, about 10 s):
 
 ```bash
 pip install -r requirements-dev.txt
 pytest
 ```
+
+To retrain the forecaster (a few minutes; it downloads ~89,000 candles from
+Binance):
+
+```bash
+python scripts/train_forecaster.py
+```
+
+It runs the walk-forward test, trains the final model on everything, and
+writes `models/forecaster_v1.joblib` with its model card. Patterns in 15-minute
+returns fade, so retrain roughly monthly; the dashboard reminds you after 30
+days. If you change the features or the training, bump `FORECASTER_VERSION` in
+`config.py` so the new model starts a fresh track record.
 
 Open `http://localhost:8501`. If the page hangs on first load and you've had
 Streamlit running on this port before, the cause is almost always a stale
@@ -170,20 +252,27 @@ workarounds:
 ```
 .
 ├── app.py                            # Streamlit entry point: forecast view, sidebar, view switcher
+├── forecaster.py                     # Features, model, walk-forward evaluation — no UI
+├── forecast_view.py                  # Forecast card + model card — rendering only
 ├── market_intel.py                   # Market data + maths (fetchers, indicators, stats, models) — no UI
 ├── intel_views.py                    # Market pulse, Liquidity, Toolkit views — rendering only
+├── track_record.py                   # Forecast storage, verification against real closes, statistics — no UI
+├── track_record_view.py              # Track record section — rendering only
+├── macro.py                          # Fed policy, FOMC odds, calendar, headlines, FOMC reactions — no UI
+├── macro_view.py                     # Macro view + forecast event-risk warning — rendering only
 ├── styles.py                         # Quiet Quant: tokens, CSS, Plotly theme, components, SVG icons
 ├── config.py                         # Model + app parameters
-├── model_bitcoin_v1_4features.keras  # Trained Keras model (4 features, 60-step input)
-├── scaler_bitcoin_v1.pkl             # Fitted MinMaxScaler
-├── tracker_data.json                 # Persistent forecast history (auto-managed, not committed)
+├── models/                           # Trained forecaster (.joblib) + its model card (.json)
+├── scripts/train_forecaster.py       # Reproducible training and walk-forward evaluation
+├── supabase/migrations/              # Track record schema + row-level security policies
 ├── requirements.txt                  # Pinned runtime dependencies
 ├── requirements-dev.txt              # + test tooling
 ├── pytest.ini
-├── tests/                            # Offline unit tests + model artifact checks
+├── tests/                            # Offline unit tests + shipped-model checks
 ├── .github/workflows/tests.yml       # CI: install pinned deps, compile, test
 └── .streamlit/
-    └── config.toml                   # Streamlit theme + server config
+    ├── config.toml                   # Streamlit theme + server config
+    └── secrets.toml.example          # Shape of the Supabase secrets
 ```
 
 ## Design system — Quiet Quant
@@ -203,20 +292,19 @@ theme dict.
 - **Contrast** — `text-primary` on `surface-base` ≈ 16:1 · `text-muted` ≈
   5.8:1 · accent ≈ 5.1:1 — all pass WCAG AA.
 
-## Performance
+## Reading the numbers
 
-Historical 15-minute directional accuracy sits in the **55–65 % band** —
-broadly consistent with academic results for short-horizon LSTMs on noisy
-crypto data. Use the **Backtest on historical range** tool in the sidebar to
-reproduce on any date window.
+Walk-forward testing avoids look-ahead, but the settings were still chosen by
+looking at past windows. The live **Track record** section is the real test:
+every number there comes from forecasts made before the candle closed. Read the
+hit rate against its interval and the base rate, not on its own.
 
 ## Disclaimer
 
-15-minute LSTM forecasts on cryptocurrency are inherently noisy. The model is
-blind to news flow, macroeconomic events, and order-book pressure — its entire
-input is the last 60 candles of price and momentum. Treat the output as **one
-signal among many**, never as financial advice. This project exists for
-educational and research purposes only.
+15-minute forecasts on cryptocurrency are inherently noisy. The model is blind
+to news and macroeconomic events: its whole input is recent candles and Binance
+order flow. Treat the output as **one input among many**, never as financial
+advice. This project exists for educational and research purposes only.
 
 ## Author
 

@@ -97,6 +97,25 @@ PLOTLY_AXIS = {
     "title":      {"font": {"family": PLOTLY_FONT, "size": 11, "color": TOKENS["text_muted"]}},
 }
 
+CHART_CONFIG = {"displayModeBar": False}
+
+
+def chart_layout(height: int, show_legend: bool = False, **extra) -> dict:
+    """Quiet Quant Plotly layout at a given height; extra keys override the theme."""
+    return {**PLOTLY_THEME, "height": height, "showlegend": show_legend, **extra}
+
+
+def style_axes(fig) -> None:
+    """Apply the shared axis style to every axis (plain and subplot figures alike)."""
+    fig.update_xaxes(**PLOTLY_AXIS)
+    fig.update_yaxes(**PLOTLY_AXIS)
+
+
+def style_subplot_titles(fig) -> None:
+    """Subplot titles as left-aligned mono eyebrows. Call right after make_subplots."""
+    fig.update_annotations(font=dict(family=PLOTLY_MONO, size=10, color=TOKENS["text_muted"]),
+                           xanchor="left", x=0)
+
 
 # ==============================================================================
 # INLINE SVG ICONS (replace emoji — vector, themeable via currentColor)
@@ -883,6 +902,8 @@ table.qq-table td:first-child { color: var(--qq-text-primary); font-family: var(
 table.qq-table tr.qq-row-hl td { background: var(--qq-accent-soft); }
 table.qq-table tr.qq-row-muted td { color: var(--qq-text-faint); }
 table.qq-table tr.qq-row-muted td:first-child { color: var(--qq-text-muted); }
+/* Opt-in wrapping for long prose cells (e.g. headlines); every other cell stays on one line. */
+table.qq-table td .qq-cell-wrap { white-space: normal; min-width: 240px; line-height: 1.45; }
 
 /* ============================================================
    SCALE BAR — diverging cold ↔ hot track with a value marker
@@ -917,6 +938,80 @@ table.qq-table tr.qq-row-muted td:first-child { color: var(--qq-text-muted); }
     color: var(--qq-text-muted);
     text-transform: uppercase;
 }
+
+/* Probability gauge: down ← 50% → up, with the no-lean zone shaded */
+.qq-prob { margin: var(--qq-space-5) 0 var(--qq-space-2) 0; }
+.qq-prob-track {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: linear-gradient(90deg,
+        rgba(200,96,122,0.75) 0%,
+        rgba(125,128,136,0.25) 50%,
+        rgba(90,159,208,0.75) 100%);
+}
+.qq-prob-zone {
+    position: absolute;
+    top: -4px;
+    bottom: -4px;
+    border-left: 1px dashed var(--qq-text-faint);
+    border-right: 1px dashed var(--qq-text-faint);
+    background: rgba(241,239,236,0.06);
+}
+
+/* Range strip: 80% band, median and reference ticks, live dot */
+.qq-range { margin: var(--qq-space-4) 0 var(--qq-space-4) 0; }
+.qq-range-track {
+    position: relative;
+    height: 22px;
+}
+.qq-range-track::before {
+    content: "";
+    position: absolute;
+    left: 0; right: 0; top: 10px;
+    height: 2px;
+    background: var(--qq-border-default);
+    border-radius: 2px;
+}
+.qq-range-band {
+    position: absolute;
+    top: 6px;
+    height: 10px;
+    border-radius: 4px;
+    background: var(--qq-accent-soft);
+    border: 1px solid var(--qq-accent-border);
+}
+.qq-range-tick {
+    position: absolute;
+    top: 1px;
+    width: 2px;
+    height: 20px;
+    margin-left: -1px;
+    border-radius: 2px;
+}
+.qq-range-dot {                     /* a ring, so ticks beneath it stay visible */
+    position: absolute;
+    top: 4px;
+    width: 14px;
+    height: 14px;
+    margin-left: -7px;
+    border-radius: 50%;
+    border: 2px solid var(--qq-text-primary);
+    box-sizing: border-box;
+}
+.qq-mark-median { background: var(--qq-accent); }
+.qq-mark-base   { background: var(--qq-text-muted); }
+.qq-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-right: 8px;
+    vertical-align: -1px;
+    border-radius: 2px;
+}
+.qq-swatch.qq-mark-live { border-radius: 50%; border: 2px solid var(--qq-text-primary); box-sizing: border-box; }
+.qq-swatch.qq-mark-band { background: var(--qq-accent-soft); border: 1px solid var(--qq-accent-border); }
+.qq-swatch.qq-mark-median, .qq-swatch.qq-mark-base { width: 3px; height: 12px; margin-left: 3px; margin-right: 12px; }
 
 /* KPI grid — equal-height cards in one row (Streamlit columns don't stretch) */
 .qq-kpi-grid {
@@ -1183,6 +1278,55 @@ def scale_bar(value: float, ticks=("Cold", "Neutral", "Hot"), lo: float = 0, hi:
         f'    <div class="qq-scale-marker" style="left:{pct:.1f}%;"></div>'
         '  </div>'
         f'  <div class="qq-scale-ticks">{tick_html}</div>'
+        '</div>'
+    )
+
+
+def probability_gauge(p_up: float, lean_threshold: float, span: float = 0.2) -> str:
+    """Where p_up sits between "lower" and "higher", zoomed to 50% ± ``span``.
+
+    Real 15-minute probabilities rarely leave 40–60%, so a full 0–100 track would
+    pin the marker to the middle. The shaded zone is 50% ± ``lean_threshold``.
+    """
+    def pos(p: float) -> float:
+        return max(0.0, min(100.0, (p - (0.5 - span)) / (2 * span) * 100))
+
+    zone_left, zone_right = pos(0.5 - lean_threshold), pos(0.5 + lean_threshold)
+    lo, hi = f"{0.5 - span:.0%}", f"{0.5 + span:.0%}"
+    return (
+        '<div class="qq-prob" role="img" '
+        f'aria-label="{p_up:.1%} chance of a higher close">'
+        '  <div class="qq-prob-track">'
+        f'    <div class="qq-prob-zone" style="left:{zone_left:.1f}%; '
+        f'width:{zone_right - zone_left:.1f}%;"></div>'
+        f'    <div class="qq-scale-marker" style="left:{pos(p_up):.1f}%;"></div>'
+        '  </div>'
+        f'  <div class="qq-scale-ticks"><span>≤{lo} · lower</span><span>50%</span>'
+        f'<span>higher · ≥{hi}</span></div>'
+        '</div>'
+    )
+
+
+def range_strip(low: float, high: float, median: float, base: float, live: float) -> str:
+    """The forecast's 80% band on a price line, with median, starting price and live price."""
+    lo, hi = min(low, base, live), max(high, base, live)
+    pad = (hi - lo) * 0.12 or max(abs(hi) * 1e-4, 1.0)
+    lo, hi = lo - pad, hi + pad
+
+    def pos(v: float) -> float:
+        return (v - lo) / (hi - lo) * 100
+
+    return (
+        '<div class="qq-range" role="img" aria-label="'
+        f'80% range ${low:,.0f} to ${high:,.0f}, median ${median:,.0f}, '
+        f'from ${base:,.0f}, live ${live:,.0f}">'
+        '  <div class="qq-range-track">'
+        f'    <div class="qq-range-band" style="left:{pos(low):.1f}%; '
+        f'width:{pos(high) - pos(low):.1f}%;"></div>'
+        f'    <div class="qq-range-tick qq-mark-base" style="left:{pos(base):.1f}%;"></div>'
+        f'    <div class="qq-range-tick qq-mark-median" style="left:{pos(median):.1f}%;"></div>'
+        f'    <div class="qq-range-dot" style="left:{pos(live):.1f}%;"></div>'
+        '  </div>'
         '</div>'
     )
 

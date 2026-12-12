@@ -2,15 +2,11 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
-import tensorflow as tf
 from datetime import datetime, timedelta, timezone
-import joblib
 import base64
 import streamlit.components.v1 as components
 import plotly.graph_objects as go
 import logging
-import json
-import os
 
 # Import configuration
 import config
@@ -22,8 +18,13 @@ from styles import TOKENS, PLOTLY_THEME, PLOTLY_AXIS, ICONS
 # Market intelligence views (sentiment, on-chain, derivatives, liquidity, toolkit)
 import market_intel as mi
 import intel_views
+import track_record as tr
+import track_record_view
+import macro_view
+import forecaster as fc
+import forecast_view
 
-VIEWS = ["Forecast", "Market pulse", "Liquidity", "Toolkit"]
+VIEWS = ["Forecast", "Market pulse", "Liquidity", "Toolkit", "Macro"]
 CHART_OVERLAYS = ["EMA 21", "EMA 55", "EMA 200", "Bollinger 20·2", "VWAP"]
 
 # ==================== LOGGING SETUP ====================
@@ -33,7 +34,7 @@ logging.basicConfig(
     datefmt=config.LOG_DATE_FORMAT
 )
 logger = logging.getLogger(__name__)
-logger.info(" Bitcoin LSTM Dashboard started")
+logger.info("BTC forecaster dashboard started")
 
 # ==================== KONFIGURASI PAGE ====================
 st.set_page_config(
@@ -93,443 +94,110 @@ def inject_custom_css():
 
 inject_custom_css()
 
-# ==================== PERSISTENT TRACKER STORAGE ====================
-TRACKER_FILE = "tracker_data.json"
-
-def load_tracker_data():
-    """Load tracker data from JSON file"""
+# ==================== TRACK RECORD ====================
+@st.cache_resource(show_spinner=False)
+def get_prediction_store() -> tr.PredictionStore:
+    """Supabase when its secrets are configured, a local JSON file otherwise."""
     try:
-        if os.path.exists(TRACKER_FILE):
-            with open(TRACKER_FILE, 'r') as f:
-                data = json.load(f)
-                logger.info(f"Tracker data loaded: {len(data.get('predictions', []))} predictions")
-                return data
-        else:
-            logger.info("No existing tracker data found, starting fresh")
-            return {
-                'predictions': [],
-                'correct': 0,
-                'last_actual_price': None
-            }
-    except Exception as e:
-        logger.error(f"Error loading tracker data: {str(e)}, starting fresh")
-        return {
-            'predictions': [],
-            'correct': 0,
-            'last_actual_price': None
-        }
+        secrets = st.secrets.to_dict()
+    except FileNotFoundError:          # no secrets.toml, i.e. local development
+        secrets = {}
+    return tr.make_store(secrets, config.TRACK_RECORD_FALLBACK_PATH)
 
-def save_tracker_data(tracker_data):
-    """Save tracker data to JSON file"""
-    try:
-        # Convert datetime objects to strings for JSON serialization
-        data_to_save = {
-            'predictions': [],
-            'correct': tracker_data.get('correct', 0),
-            'last_actual_price': tracker_data.get('last_actual_price')
-        }
-        
-        # Convert predictions with datetime to serializable format
-        for pred in tracker_data.get('predictions', []):
-            pred_copy = pred.copy()
-            if isinstance(pred_copy.get('timestamp'), datetime):
-                pred_copy['timestamp'] = pred_copy['timestamp'].isoformat()
-            data_to_save['predictions'].append(pred_copy)
-        
-        # Keep only last 100 predictions to avoid file bloat
-        data_to_save['predictions'] = data_to_save['predictions'][-100:]
-        
-        with open(TRACKER_FILE, 'w') as f:
-            json.dump(data_to_save, f, indent=2)
-        
-        logger.info(f"Tracker data saved: {len(data_to_save['predictions'])} predictions")
-        return True
-    except Exception as e:
-        logger.error(f"Error saving tracker data: {str(e)}")
-        return False
 
-# ==================== ACCURACY METRICS CALCULATION ====================
-def calculate_accuracy_metrics(predictions_list):
+def _binance_closes(targets):
+    return tr.binance_closes(targets, config.BINANCE_BASE_URL, config.BINANCE_SYMBOL)
+
+
+@st.cache_data(ttl=config.TRACK_RECORD_TTL, show_spinner=False)
+def load_track_record(model_version: str):
+    """(record newest first, error reason or None), scoring forecasts that have come due."""
+    record, err = mi.safe(tr.load_record, get_prediction_store(), model_version,
+                          config.TRACK_RECORD_WINDOW, _binance_closes)
+    return record or [], err
+
+
+# ==================== FORECAST ====================
+@st.cache_resource(show_spinner=False)
+def load_forecaster() -> fc.Forecaster:
+    model = fc.Forecaster.load(config.FORECASTER_PATH)
+    logger.info(f"Forecaster {model.version} loaded, trained until {model.trained_until}")
+    return model
+
+
+def compute_forecast(model: fc.Forecaster, df_raw: pd.DataFrame):
+    """(forecast for the forming candle's close, None) or (None, why it is unavailable)."""
+    if st.session_state.get('data_source_used') != 'binance':
+        return None, ("The model reads Binance order flow (taker volume and trade counts), and "
+                      "Binance is unreachable right now, so prices are coming from Yahoo Finance. "
+                      "Use Force refresh data in the sidebar to try Binance again.")
+    as_of = st.session_state.get('data_as_of') or datetime.now(timezone.utc)
+    forecast, err = mi.safe(model.predict, df_raw, as_of)
+    if err:
+        return None, f"The forecast couldn't be computed: {err}."
+    return forecast, None
+
+
+@st.cache_data(ttl=config.TRACK_RECORD_TTL, show_spinner=False, max_entries=8)
+def _log_forecast_once(version: str, target, base: float, median: float, p_up: float,
+                       low: float, high: float):
+    """Write one candle's forecast at most once per TTL per server.
+
+    Every visitor during a candle gets the same forecast and the store keeps the
+    first write, so repeating the call is harmless; caching only saves requests.
     """
-    Calculate MAE, RMSE, and directional accuracy from prediction history.
-    Returns dict with metrics or None if insufficient data.
-    """
-    if not predictions_list or len(predictions_list) < 2:
-        return None
-    
-    # Filter predictions that have actual prices
-    valid_predictions = [p for p in predictions_list if p.get('actual_price') is not None]
-    
-    if len(valid_predictions) < 2:
-        return None
-    
-    predicted_prices = [p['predicted_price'] for p in valid_predictions]
-    actual_prices = [p['actual_price'] for p in valid_predictions]
-    
-    # Calculate MAE (Mean Absolute Error)
-    errors = [abs(pred - actual) for pred, actual in zip(predicted_prices, actual_prices)]
-    mae = np.mean(errors)
-    
-    # Calculate RMSE (Root Mean Square Error)
-    squared_errors = [(pred - actual) ** 2 for pred, actual in zip(predicted_prices, actual_prices)]
-    rmse = np.sqrt(np.mean(squared_errors))
-    
-    # Calculate Directional Accuracy
-    correct_directions = 0
-    for p in valid_predictions:
-        predicted_direction = p.get('direction', 'unknown')
-        current_price = p.get('current_price', 0)
-        actual_price = p.get('actual_price', 0)
-        actual_direction = 'up' if actual_price > current_price else 'down'
-        
-        if predicted_direction == actual_direction:
-            correct_directions += 1
-    
-    directional_accuracy = (correct_directions / len(valid_predictions)) * 100
-    
-    return {
-        'mae': mae,
-        'rmse': rmse,
-        'directional_accuracy': directional_accuracy,
-        'total_predictions': len(valid_predictions)
-    }
+    prediction = tr.Prediction(model_version=version, target_time=target, base_price=base,
+                               predicted_close=median, p_up=p_up, range_low=low, range_high=high)
+    result, err = mi.safe(tr.log_forecast, get_prediction_store(), prediction)
+    if result is tr.LogResult.LOGGED:
+        load_track_record.clear()
+        logger.info(f"Forecast for the {target:%H:%M} UTC close logged")
+    return result, err
 
 
-# ==================== ACTUAL PRICE UPDATE SYSTEM ====================
-def update_actual_prices(tracker_data, current_df):
-    """
-    Auto-update actual prices for predictions older than 15 minutes.
-    Returns number of predictions updated.
-    """
-    updated_count = 0
-    current_time = datetime.now()
-    current_price = current_df['Close'].iloc[-1]
-    
-    for pred in tracker_data.get('predictions', []):
-        if pred.get('actual_price') is None:
-            pred_time = pred.get('timestamp')
-            if isinstance(pred_time, str):
-                pred_time = datetime.fromisoformat(pred_time)
-            
-            # Check if prediction is older than 15 minutes
-            if pred_time and (current_time - pred_time).total_seconds() >= 900: # 15 min = 900 sec
-                pred['actual_price'] = current_price
-                updated_count += 1
-    
-    return updated_count
+def record_forecast(forecast: fc.Forecast, version: str) -> str:
+    """Log the forecast to the track record. Returns the status line shown under it."""
+    result, err = _log_forecast_once(version, forecast.target_time, forecast.base_price,
+                                     forecast.median, forecast.p_up, forecast.low, forecast.high)
+    if err:
+        return track_record_view.log_status(None, forecast.target_time,
+                                            f"the track record is {err}")
+    return track_record_view.log_status(result, forecast.target_time)
 
 
-def manual_update_all_actual_prices(tracker_data, current_price):
-    """
-    Manually update ALL predictions with current price (for testing/demo).
-    Returns number of predictions updated.
-    """
-    updated_count = 0
-    
-    for pred in tracker_data.get('predictions', []):
-        if pred.get('actual_price') is None:
-            pred['actual_price'] = current_price
-            updated_count += 1
-    
-    return updated_count
+def send_forecast_alert(forecast: fc.Forecast) -> None:
+    """Telegram the forecast once per candle per session, if the user turned it on."""
+    if not st.session_state.get('alert_settings', {}).get('prediction'):
+        return
+    bot_token = st.session_state.get('telegram_bot_token', '')
+    chat_id = st.session_state.get('telegram_chat_id', '')
+    if not (bot_token and chat_id) or st.session_state.get('alerted_target') == forecast.target_time:
+        return
+    lean = {"up": "Leans higher", "down": "Leans lower", None: "No lean (coin-flip zone)"}
+    base_close = forecast.base_time + fc.CANDLE
+    message = f"""
+<b>BTC 15M FORECAST · {forecast.target_time:%H:%M} UTC close</b>
 
+Chance of a higher close: {forecast.p_up:.1%}
+Signal: {lean[forecast.lean]}
 
-# ==================== ACCURACY TREND CHART ====================
-def create_accuracy_trend_chart(tracker_data):
-    """
-    Create trend chart showing model accuracy over time.
-    Shows directional accuracy, MAE, and RMSE as predictions accumulate.
-    """
-    from plotly.subplots import make_subplots
-    
-    preds = [p for p in tracker_data.get('predictions', []) if p.get('actual_price') is not None]
-    
-    if len(preds) < 2:
-        return None
-    
-    # Calculate cumulative metrics
-    def calc_cumulative_metrics(predictions):
-        counts = []
-        dir_acc = []
-        mae_vals = []
-        rmse_vals = []
-        
-        for i in range(2, len(predictions) + 1):
-            subset = predictions[:i]
-            counts.append(i)
-            
-            # Directional accuracy
-            correct = sum(1 for p in subset if p.get('direction') == ('up' if p['actual_price'] > p['current_price'] else 'down'))
-            dir_acc.append((correct / i) * 100)
-            
-            # MAE
-            errors = [abs(p['predicted_price'] - p['actual_price']) for p in subset]
-            mae_vals.append(np.mean(errors))
-            
-            # RMSE
-            squared_errors = [(p['predicted_price'] - p['actual_price']) ** 2 for p in subset]
-            rmse_vals.append(np.sqrt(np.mean(squared_errors)))
-        
-        return counts, dir_acc, mae_vals, rmse_vals
-    
-    # Three stacked panels — sequential, low-density. Subtitles use eyebrow-style caps.
-    fig = make_subplots(
-        rows=3, cols=1,
-        subplot_titles=('DIRECTIONAL ACCURACY', 'MEAN ABSOLUTE ERROR', 'ROOT MEAN SQUARE ERROR'),
-        vertical_spacing=0.12,
-        row_heights=[0.34, 0.33, 0.33]
-    )
+From: ${forecast.base_price:,.2f} ({base_close:%H:%M} UTC close)
+80% range: ${forecast.low:,.0f} – ${forecast.high:,.0f}
+Median: ${forecast.median:,.0f}
 
-    if len(preds) >= 2:
-        counts, dir_vals, mae_vals, rmse_vals = calc_cumulative_metrics(preds)
+For reference only, not financial advice.
+"""
+    sent, _ = send_telegram_message(bot_token, chat_id, message)
+    if sent:
+        st.session_state['alerted_target'] = forecast.target_time
 
-        # All three use the same accent — restraint. Marker only at last point.
-        marker_emphasis = dict(size=6, color=TOKENS["accent"],
-                               line=dict(color=TOKENS["surface_base"], width=1))
-
-        fig.add_trace(go.Scatter(
-            x=counts, y=dir_vals,
-            name='Directional Accuracy',
-            line=dict(color=TOKENS["accent"], width=1.6),
-            mode='lines',
-            showlegend=False,
-            hovertemplate='<b>%{y:.1f}%</b> · n=%{x}<extra></extra>',
-        ), row=1, col=1)
-
-        fig.add_trace(go.Scatter(
-            x=[counts[-1]], y=[dir_vals[-1]],
-            mode='markers', marker=marker_emphasis, showlegend=False,
-            hoverinfo='skip',
-        ), row=1, col=1)
-
-        fig.add_trace(go.Scatter(
-            x=counts, y=mae_vals, name='MAE',
-            line=dict(color=TOKENS["text_secondary"], width=1.4),
-            mode='lines', showlegend=False,
-            hovertemplate='<b>$%{y:,.2f}</b> · n=%{x}<extra></extra>',
-        ), row=2, col=1)
-        fig.add_trace(go.Scatter(
-            x=[counts[-1]], y=[mae_vals[-1]],
-            mode='markers', marker=marker_emphasis, showlegend=False, hoverinfo='skip',
-        ), row=2, col=1)
-
-        fig.add_trace(go.Scatter(
-            x=counts, y=rmse_vals, name='RMSE',
-            line=dict(color=TOKENS["text_secondary"], width=1.4),
-            mode='lines', showlegend=False,
-            hovertemplate='<b>$%{y:,.2f}</b> · n=%{x}<extra></extra>',
-        ), row=3, col=1)
-        fig.add_trace(go.Scatter(
-            x=[counts[-1]], y=[rmse_vals[-1]],
-            mode='markers', marker=marker_emphasis, showlegend=False, hoverinfo='skip',
-        ), row=3, col=1)
-
-    # Apply shared axis style to every subplot
-    for r in (1, 2, 3):
-        fig.update_xaxes(**PLOTLY_AXIS, row=r, col=1)
-        fig.update_yaxes(**PLOTLY_AXIS, row=r, col=1)
-
-    fig.update_xaxes(title_text="Predictions verified", row=3, col=1)
-    fig.update_yaxes(title_text="Accuracy %",  row=1, col=1, ticksuffix="%")
-    fig.update_yaxes(title_text="USD", row=2, col=1, tickprefix="$")
-    fig.update_yaxes(title_text="USD", row=3, col=1, tickprefix="$")
-
-    # Subtitle styling — eyebrow caps in muted mono
-    fig.update_annotations(
-        font=dict(family="JetBrains Mono, monospace", size=10, color=TOKENS["text_muted"]),
-        xanchor='left', x=0,
-    )
-
-    fig.update_layout(
-        **PLOTLY_THEME,
-        height=620,
-        showlegend=False,
-    )
-    return fig
-
-
-# ==================== BACKTESTING SYSTEM ====================
-def fetch_binance_historical(start_date, end_date, symbol="BTCUSDT", interval="15m"):
-    """
-    Fetch historical OHLCV from Binance data-api with pagination.
-    Supports any historical date range — no 60-day yfinance limit.
-    Logic mirrors the Jupyter notebook approach exactly.
-    """
-    import requests as _req
-
-    url = "https://data-api.binance.vision/api/v3/klines"
-    start_milli   = int(pd.Timestamp(start_date).timestamp() * 1000)
-    end_milli     = int(pd.Timestamp(end_date).timestamp() * 1000)
-    current_start = start_milli
-    all_klines    = []
-
-    logger.info(f"Fetching Binance historical: {start_date} → {end_date}")
-
-    while current_start < end_milli:
-        params = {
-            "symbol":    symbol,
-            "interval":  interval,
-            "startTime": current_start,
-            "endTime":   end_milli,
-            "limit":     1000,
-        }
-        try:
-            resp = _req.get(url, params=params, timeout=15)
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception as e:
-            logger.error(f"Binance API request failed: {e}")
-            break
-
-        if not data:
-            break
-
-        all_klines.extend(data)
-        current_start = data[-1][0] + 1  # advance to avoid duplicate candle
-
-    if not all_klines:
-        return None
-
-    cols = [
-        'OpenTime','Open','High','Low','Close','Volume',
-        'CloseTime','QuoteVolume','Trades','TakerBuyBase','TakerBuyQuote','Ignore'
-    ]
-    df = pd.DataFrame(all_klines, columns=cols)
-    df['OpenTime'] = pd.to_datetime(df['OpenTime'], unit='ms')
-    df.set_index('OpenTime', inplace=True)
-    for col in ['Open','High','Low','Close','Volume']:
-        df[col] = df[col].astype(float)
-
-    df = df[['Open','High','Low','Close','Volume']]
-    logger.info(f"Binance historical fetched: {len(df)} klines")
-    return df
-
-
-def run_backtest(start_date, end_date, model_v1, scaler_v1):
-    """
-    Run backtesting using Binance API — no date-range restriction.
-    Returns comprehensive metrics and prediction history.
-    """
-    try:
-        # --- Ambil data dari Binance (bukan yfinance, bebas batas tanggal) ---
-        df_hist = fetch_binance_historical(start_date, end_date)
-
-        if df_hist is None or df_hist.empty or len(df_hist) < 100:
-            return None, (
-                "Insufficient historical data for selected date range. "
-                "Pastikan koneksi internet aktif dan rentang tanggal memiliki cukup data."
-            )
-
-        logger.info(f"Backtest dataset: {len(df_hist)} rows "
-                    f"({df_hist.index[0]} → {df_hist.index[-1]})")
-
-        # Hitung indikator teknikal (tanpa @st.cache_data karena data lokal)
-        df_full, df_model = calculate_technical_indicators(df_hist)
-
-        if len(df_model) < 62:
-            return None, "Data setelah kalkulasi indikator tidak cukup (butuh minimal 62 baris)."
-
-        # ── VECTORIZED SLIDING WINDOW + BATCH PREDICTION ─────────────────
-        # Rename kolom agar cocok dengan nama kolom saat scaler di-fit
-        df_scaled_input = df_model.copy()
-        if len(df_scaled_input.columns) == 4:
-            df_scaled_input.columns = ['Close', 'RSI', 'MACD', 'MACD_Signal']
-
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            scaled_data = scaler_v1.transform(df_scaled_input)
-
-        time_step = 60
-        n_samples = len(scaled_data) - time_step
-
-        # Build seluruh sliding window sekaligus (tanpa loop) — O(1) overhead
-        idx = np.arange(time_step)[None, :] + np.arange(n_samples)[:, None]
-        X_all = scaled_data[idx]  # shape: (n_samples, 60, 4)
-
-        # Satu kali model.predict untuk semua sample — 40-100x lebih cepat
-        logger.info(f"Batched prediction: {n_samples} samples...")
-        pred_scaled = model_v1.predict(X_all, batch_size=512, verbose=0)
-
-        # Inverse-transform: hanya kolom Close (index 0)
-        dummy = np.zeros((len(pred_scaled), 4))
-        dummy[:, 0] = pred_scaled.flatten()
-        y_pred = scaler_v1.inverse_transform(dummy)[:, 0]
-
-        # ── HITUNG METRIK ─────────────────────────────────────────────────
-        results = {'predictions': [], 'directional_correct': 0, 'total': 0}
-
-        for i in range(n_samples):
-            # FIX: gunakan df_model (sudah dropna) bukan df_hist
-            # Ini menghilangkan bug alignment akibat warmup indikator teknikal
-            actual_price  = df_model['Close'].iloc[i + time_step]
-            current_price = df_model['Close'].iloc[i + time_step - 1]
-            pred          = float(y_pred[i])
-
-            error = abs(pred - actual_price)
-
-            # FIX: directional accuracy tanpa threshold — murni np.sign
-            direction        = 'up' if pred > current_price else 'down'
-            actual_direction = 'up' if actual_price > current_price else 'down'
-            is_correct       = direction == actual_direction
-
-            results['predictions'].append({
-                'predicted':         pred,
-                'actual':            actual_price,
-                'error':             error,
-                'direction_correct': is_correct,
-            })
-            if is_correct:
-                results['directional_correct'] += 1
-            results['total'] += 1
-
-        metrics = {}
-        preds   = results['predictions']
-
-        if preds:
-            errors = [p['error'] for p in preds]
-            metrics['v1'] = {
-                'total_predictions':    len(preds),
-                'directional_accuracy': (results['directional_correct'] / results['total']) * 100,
-                'mae':                  np.mean(errors),
-                'rmse':                 np.sqrt(np.mean([e**2 for e in errors])),
-                'min_error':            np.min(errors),
-                'max_error':            np.max(errors),
-                'median_error':         np.median(errors),
-            }
-        else:
-            metrics['v1'] = None
-
-        return metrics, None
-
-    except Exception as e:
-        logger.error(f"Backtest error: {e}")
-        import traceback
-        logger.error(traceback.format_exc())
-        return None, str(e)
-
-# ==================== LOAD MODEL & SCALER ====================
-@st.cache_resource
-def load_model_and_scaler():
-    """Load pretrained LSTM model and scaler (4 features)"""
-    try:
-        model = tf.keras.models.load_model(config.MODEL_PATH)
-        scaler = joblib.load(config.SCALER_PATH)
-        logger.info(" Model (4 features) loaded successfully")
-        return model, scaler
-    except Exception as e:
-        st.error(f" Error loading Model: {str(e)}")
-        st.stop()
-
-# Load model
-model, scaler = load_model_and_scaler()
 
 # ==================== FUNGSI AMBIL DATA LIVE ====================
 def get_binance_btc_data():
     """
     Fetch real-time BTCUSDT data from Binance Public API.
-    Returns DataFrame with columns: Open, High, Low, Close, Volume
-    Includes retry logic for reliability.
+    Returns OHLCV plus Trades and TakerBuyBase (the forecaster's order-flow
+    inputs). The last row is the candle still forming. Retries on failure.
     """
     import requests
     import time
@@ -541,6 +209,8 @@ def get_binance_btc_data():
         try:
             logger.info(f"Fetching Bitcoin data from Binance (attempt {attempt + 1}/{max_retries})")
             
+            # Every candle that had closed by this moment is final in the response.
+            requested_at = datetime.now(timezone.utc)
             url = f"{config.BINANCE_BASE_URL}/api/v3/klines"
             params = {
                 "symbol": config.BINANCE_SYMBOL,
@@ -571,13 +241,16 @@ def get_binance_btc_data():
             df['Low'] = df['Low'].astype(float)
             df['Close'] = df['Close'].astype(float)
             df['Volume'] = df['Volume'].astype(float)
+            df['Trades'] = df['Trades'].astype(float)
+            df['TakerBuyBase'] = df['TakerBuyBase'].astype(float)
             
             # Convert timestamp to datetime index
             df['OpenTime'] = pd.to_datetime(df['OpenTime'], unit='ms')
             df.set_index('OpenTime', inplace=True)
             
-            # Keep only OHLCV columns (same format as yfinance)
-            df = df[['Open', 'High', 'Low', 'Close', 'Volume']]
+            # OHLCV like yfinance, plus the order flow the forecaster reads
+            df = df[['Open', 'High', 'Low', 'Close', 'Volume', 'Trades', 'TakerBuyBase']]
+            st.session_state['data_as_of'] = requested_at
             
             logger.info(f" Binance data fetched successfully: {len(df)} candles")
             return df
@@ -655,59 +328,13 @@ def get_live_bitcoin_data():
     st.error(" Failed to fetch data from Yahoo Finance (Empty Data)")
     st.stop()
 
-# ==================== DATA VALIDATION ====================
-def validate_data_for_prediction(df, min_rows=config.MIN_DATA_ROWS):
-    """
-    Validate if data is suitable for LSTM prediction
-    Returns: (is_valid: bool, message: str)
-    """
-    logger.info("Validating data for prediction...")
-    
-    # Check 1: DataFrame not empty
-    if df is None or df.empty:
-        logger.error("Validation failed: Empty DataFrame")
-        return False, " Data kosong. Tidak bisa melakukan prediksi."
-    
-    # Check 2: Required columns exist
-    required_cols = ['Open', 'High', 'Low', 'Close']
-    missing_cols = [col for col in required_cols if col not in df.columns]
-    if missing_cols:
-        return False, f" Kolom yang diperlukan tidak ada: {', '.join(missing_cols)}"
-    
-    # Check 3: Sufficient data points
-    if len(df) < min_rows:
-        return False, f" Data tidak cukup untuk prediksi. Diperlukan minimal {min_rows} candle, tersedia {len(df)}."
-    
-    # Check 4: No NaN values in critical columns
-    if df[required_cols].isnull().any().any():
-        nan_cols = df[required_cols].columns[df[required_cols].isnull().any()].tolist()
-        return False, f" Data mengandung nilai kosong (NaN) pada kolom: {', '.join(nan_cols)}"
-    
-    # Check 5: Price values are positive
-    if (df['Close'] <= 0).any():
-        return False, " Data harga mengandung nilai negatif atau nol. Data tidak valid."
-    
-    # Check 6: Reasonable price range (sanity check for BTC)
-    min_price = df['Close'].min()
-    max_price = df['Close'].max()
-    if min_price < config.MIN_PRICE_USD or max_price > config.MAX_PRICE_USD:
-        logger.error(f"Validation failed: Price out of range (${min_price:,.0f} - ${max_price:,.0f})")
-        return False, f" Harga di luar rentang wajar (${min_price:,.0f} - ${max_price:,.0f}). Kemungkinan data corrupt."
-    
-    # All checks passed
-    logger.info(" Data validation passed")
-    return True, " Data valid untuk prediksi."
-
 # ==================== FEATURE ENGINEERING ====================
 @st.cache_data(ttl=config.CACHE_TTL_INDICATORS, show_spinner=False,
                hash_funcs={pd.DataFrame: lambda df: df.to_json()})
 def calculate_technical_indicators(df):
     """
-    Calculate technical indicators for LSTM model:
-    4 features: Close, RSI, MACD, Signal
-    
+    RSI(14) and MACD(12, 26, 9) for the chart, the metric cards and the alerts.
     Cached for 5 minutes to improve performance.
-    Returns: (df_features, df_model)
     """
     logger.info(f"Calculating technical indicators for {len(df)} candles")
     
@@ -730,12 +357,8 @@ def calculate_technical_indicators(df):
     logger.debug(f"MACD calculated: {macd_line.iloc[-1]:.4f}")
     
     df_features = df_features.dropna()
-    
-    # Model: 4 features (Close, RSI, MACD, Signal)
-    df_model = df_features[['Close', 'RSI_14', 'MACD_12_26_9', 'MACDs_12_26_9']].copy()
-    
-    logger.info(f"Technical indicators calculated. {len(df_model)} rows")
-    return df_features, df_model
+    logger.info(f"Technical indicators calculated. {len(df_features)} rows")
+    return df_features
 
 # ==================== TELEGRAM ALERT SYSTEM ====================
 def send_telegram_message(bot_token, chat_id, message):
@@ -882,63 +505,6 @@ def render_tradingview_widget():
 
 
 
-
-# ==================== LSTM PREDICTION ====================
-def predict_next_price(df_model, model, scaler, sequence_length=config.SEQUENCE_LENGTH):
-    logger.debug(f"Starting LSTM prediction with sequence length: {sequence_length}")
-    
-    if len(df_model) < sequence_length:
-        logger.error(f"Insufficient data: {len(df_model)} rows (need {sequence_length})")
-        st.error(f" Data insufficient! Need {sequence_length} rows.")
-        return None, None, None
-    
-    # Ambil 60 data terakhir dan ubah nama kolom untuk menghindari warning sklearn
-    import warnings
-    last_sequence_df = df_model.iloc[-sequence_length:].copy()
-    
-    # Fallback to safely renaming columns to what scaler expects
-    if len(last_sequence_df.columns) == 4:
-        last_sequence_df.columns = ['Close', 'RSI', 'MACD', 'MACD_Signal']
-        
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        last_sequence_scaled = scaler.transform(last_sequence_df)
-        
-    X_input = last_sequence_scaled.reshape(1, sequence_length, 4)
-    
-    logger.debug(f"Input shape: {X_input.shape}")
-    prediction_scaled = model.predict(X_input, verbose=0)
-    
-    # Inverse Transform Logic
-    dummy_array = np.zeros((1, 4))
-    dummy_array[0, 0] = prediction_scaled[0, 0]
-    predicted_price = scaler.inverse_transform(dummy_array)[0, 0]
-    
-    logger.debug(f"Raw prediction: ${predicted_price:,.2f}")
-    
-    # Confidence Calculation (Standard deviation/Trend based)
-    recent_prices = df_model['Close'].iloc[-10:].values
-    price_changes = np.diff(recent_prices)
-    volatility = np.std(price_changes)
-    trend_consistency = np.abs(np.sum(np.sign(price_changes))) / len(price_changes)
-    
-    volatility_factor = min(volatility / np.mean(recent_prices) * 100, 1.0)
-    confidence = config.CONFIDENCE_BASE + (trend_consistency * config.CONFIDENCE_TREND_WEIGHT) - (volatility_factor * config.CONFIDENCE_VOLATILITY_WEIGHT)
-    confidence = max(config.CONFIDENCE_MIN, min(config.CONFIDENCE_MAX, confidence))
-    
-    logger.debug(f"Confidence score: {confidence:.1f}% (volatility: {volatility:.2f}, trend: {trend_consistency:.2f})")
-    
-    current_price = df_model['Close'].iloc[-1]
-    avg_move = np.mean(np.abs(price_changes))
-    
-    scenarios = {
-        'best': predicted_price + (avg_move * 1.5),
-        'worst': predicted_price - (avg_move * 1.5),
-        'likely': (predicted_price * 0.7) + (current_price * 0.3)
-    }
-    
-    logger.debug(f"Prediction complete: ${predicted_price:,.2f} (Confidence: {confidence:.1f}%)")
-    return predicted_price, confidence, scenarios
 
 # ==================== VISUALISASI CHART UTAMA ====================
 def _add_price_overlays(fig, df, overlays, n_last=100):
@@ -1111,7 +677,7 @@ def render_footer():
                     <div style="font-family:var(--qq-font-sans); font-size:15px;
                                 font-weight:600; color:var(--qq-text-primary);
                                 line-height:1.4;">
-                        Bitcoin intraday forecasting with LSTM, RSI and MACD
+                        Probabilistic 15-minute Bitcoin forecasting
                     </div>
                     <div style="font-family:var(--qq-font-sans); font-size:13px;
                                 color:var(--qq-text-muted); margin-top:6px; line-height:1.55;">
@@ -1132,9 +698,9 @@ def render_footer():
                     <div class="qq-eyebrow" style="margin-bottom:10px;">Stack</div>
                     <div style="font-family:var(--qq-font-mono); font-size:12px;
                                 color:var(--qq-text-secondary); line-height:1.7;">
-                        Streamlit · TensorFlow · Plotly<br/>
+                        Streamlit · scikit-learn · Plotly · Supabase<br/>
                         Binance · OKX · Hyperliquid<br/>
-                        CoinMetrics · alternative.me
+                        CoinMetrics · alternative.me · FRED
                     </div>
                 </div>
             </div>
@@ -1152,6 +718,8 @@ def render_footer():
 
 # ==================== MAIN APP LAYOUT ====================
 def main():
+    model, model_err = mi.safe(load_forecaster)
+
     # --- Sidebar ---
     with st.sidebar:
         # Compact brand block — small static logo, eyebrow caps, no spin/dance.
@@ -1165,165 +733,29 @@ def main():
                 <div style="font-family:'JetBrains Mono', monospace; font-size:11px;
                             letter-spacing:0.18em; text-transform:uppercase;
                             color:var(--qq-text-muted); line-height:1.4;">
-                    BTC · LSTM<br/>
-                    <span style="color:var(--qq-text-faint);">Predictor</span>
+                    BTC · 15M<br/>
+                    <span style="color:var(--qq-text-faint);">Forecaster</span>
                 </div>
             </div>
         """, unsafe_allow_html=True)
 
         # Model meta — terse, mono labels
-        st.markdown(f"""
-            <div class="qq-eyebrow" style="margin-bottom:8px;">Model</div>
-            <div style="font-family:var(--qq-font-mono); font-size:12px;
-                        color:var(--qq-text-secondary); line-height:1.85;">
-                <div>LSTM · 60 timesteps</div>
-                <div>4 features · Close, RSI, MACD, Signal</div>
-                <div>Horizon · 15m</div>
-            </div>
-        """, unsafe_allow_html=True)
+        if model is not None:
+            trained = pd.Timestamp(model.trained_until)
+            model_lines = (f"<div>Gradient boosting · {len(model.features)} features</div>"
+                           "<div>Price, volatility, order flow</div>"
+                           "<div>Output · P(higher) + 80% range</div>"
+                           f"<div>Trained to · {trained:%d %b %Y}</div>")
+        else:
+            model_lines = "<div>Model unavailable</div>"
+        st.markdown(
+            '<div class="qq-eyebrow" style="margin-bottom:8px;">Model</div>'
+            '<div style="font-family:var(--qq-font-mono); font-size:12px; '
+            f'color:var(--qq-text-secondary); line-height:1.85;">{model_lines}</div>',
+            unsafe_allow_html=True)
 
         st.markdown("<hr/>", unsafe_allow_html=True)
-
-        # Performance section
-        st.markdown('<div class="qq-eyebrow">Performance</div>',
-                    unsafe_allow_html=True)
-        
-        # Initialize performance tracking in session state from persistent storage
-        if 'performance_tracker' not in st.session_state:
-            st.session_state['performance_tracker'] = load_tracker_data()
-        
-        tracker = st.session_state['performance_tracker']
-        
-        # Calculate accuracy if we have data
-        if len(tracker.get('predictions', [])) > 0:
-            metrics = calculate_accuracy_metrics(tracker['predictions'])
-            
-            # Basic accuracy (fallback if no actual prices yet)
-            accuracy = (tracker.get('correct', 0) / len(tracker['predictions'])) * 100 if len(tracker['predictions']) > 0 else 0
-            
-            # Display performance with enhanced metrics
-            if metrics:
-                st.metric("Directional accuracy", f"{metrics['directional_accuracy']:.1f}%")
-                st.caption(f"MAE  ${metrics['mae']:,.2f}")
-                st.caption(f"RMSE ${metrics['rmse']:,.2f}")
-                st.caption(f"{metrics['total_predictions']} verified")
-            else:
-                st.metric("Accuracy", f"{accuracy:.1f}%")
-                st.caption(f"{len(tracker['predictions'])} predictions")
-                st.caption("Awaiting actual prices")
-
-            # Reset button
-            if st.button("Reset tracker", width="stretch"):
-                # Delete JSON file
-                if os.path.exists(TRACKER_FILE):
-                    os.remove(TRACKER_FILE)
-                    logger.info("Tracker data file deleted")
-
-                # Reset session state
-                st.session_state['performance_tracker'] = {
-                    'predictions': [],
-                    'correct': 0,
-                    'last_actual_price': None
-                }
-                st.success("Tracker cleared.")
-                st.rerun()
-
-            # Manual Update Actual Prices Button
-            st.write("---")
-            if st.button("Update actual prices", width="stretch", help="Manually update all predictions with current price for testing"):
-                st.session_state['trigger_manual_update'] = True
-                st.rerun()
-
-        else:
-            # Elegant empty state — explains what triggers the metric
-            st.markdown("""
-                <div style="padding:14px 16px; border:1px dashed var(--qq-border-default);
-                            border-radius:var(--qq-radius-md);
-                            color:var(--qq-text-muted); font-size:12.5px; line-height:1.55;">
-                    Run a prediction to start tracking.<br/>
-                    Each forecast is matched against the actual close after 15 minutes.
-                </div>
-            """, unsafe_allow_html=True)
-
-        # Prediction History & Error Analysis
-        if len(tracker.get('predictions', [])) > 0:
-            st.write("---")
-            with st.expander("History · last 10 predictions", expanded=False):
-                st.caption("Individual errors with outlier flag (>2σ)")
-                
-                pred_data = []
-                for i, pred in enumerate(tracker['predictions'][-10:], 1): # Last 10
-                    if pred.get('actual_price') is not None:
-                        error = abs(pred['predicted_price'] - pred['actual_price'])
-                        direction_correct = "Benar" if pred.get('direction') == ('up' if pred['actual_price'] > pred['current_price'] else 'down') else "Salah"
-                        pred_data.append({
-                            '#': i,
-                            'Predicted': f"${pred['predicted_price']:.2f}",
-                            'Actual': f"${pred['actual_price']:.2f}",
-                            'Error': f"${error:.2f}",
-                            'Dir': direction_correct
-                        })
-                
-                if pred_data:
-                    import pandas as pd
-                    df_hist = pd.DataFrame(pred_data)
-                    st.dataframe(df_hist, width="stretch", hide_index=True)
-                    
-                    # Highlight outliers
-                    errors = [float(d['Error'].replace('$','').replace(',','')) for d in pred_data]
-                    if len(errors) > 2:
-                        mean_error = np.mean(errors)
-                        std_error = np.std(errors)
-                        outliers = [i+1 for i, e in enumerate(errors) if abs(e - mean_error) > 2 * std_error]
-                        if outliers:
-                            st.warning(f"Outliers flagged: #{', #'.join(map(str, outliers))}")
-                else:
-                    st.caption("No verified predictions yet")
-
-        st.write("---")
         st.markdown('<div class="qq-eyebrow">Tools</div>', unsafe_allow_html=True)
-
-        # Backtesting Section
-        with st.expander("Backtest on historical range", expanded=False):
-            st.caption("Replay the model over past 15-minute candles")
-            
-            # Date range selector
-            col_date1, col_date2 = st.columns(2)
-            with col_date1:
-                start_date = st.date_input(
-                    "Start Date",
-                    value=datetime.now() - timedelta(days=7),
-                    max_value=datetime.now() - timedelta(days=1)
-                )
-            with col_date2:
-                end_date = st.date_input(
-                    "End Date",
-                    value=datetime.now() - timedelta(days=1),
-                    max_value=datetime.now()
-                )
-            
-            # Run backtest button
-            if st.button("Run backtest", width="stretch"):
-                if start_date >= end_date:
-                    st.error("Start date must be before end date.")
-                else:
-                    with st.spinner("Running backtest…"):
-                        metrics, error = run_backtest(
-                            start_date, end_date,
-                            model, scaler
-                        )
-
-                        if error:
-                            st.error(f"Backtest failed: {error}")
-                        elif metrics:
-                            st.session_state['backtest_results'] = metrics
-                            # Results render in the Forecast view — take the user there.
-                            # (Safe: the view switcher widget is created later in this run.)
-                            st.session_state['qq_view'] = "Forecast"
-                            st.success("Backtest complete.")
-                            st.rerun()
-                        else:
-                            st.error("No results generated.")
 
         # Force Refresh Button
         if st.button("Force refresh data", width="stretch"):
@@ -1376,7 +808,7 @@ You will receive alerts here.
         alert_rsi_overbought = st.checkbox("RSI overbought (>70)", value=False, key="alert_rsi_ob")
         alert_rsi_oversold   = st.checkbox("RSI oversold (<30)",   value=False, key="alert_rsi_os")
         alert_macd           = st.checkbox("MACD signal cross",    value=False, key="alert_macd")
-        alert_prediction     = st.checkbox("Prediction result",    value=False, key="alert_pred")
+        alert_prediction     = st.checkbox("New forecast (each candle)", value=False, key="alert_pred")
         
         # Store alert settings in session state
         if 'alert_settings' not in st.session_state:
@@ -1424,35 +856,12 @@ You will receive alerts here.
         df_raw = get_live_bitcoin_data()
     _t1 = datetime.now()
     with st.spinner("Computing technical indicators…"):
-        df_full, df_model = calculate_technical_indicators(df_raw)
+        df_full = calculate_technical_indicators(df_raw)
     _t2 = datetime.now()
     logger.info(
         f"Render phase timing — fetch: {(_t1 - _t0).total_seconds():.2f}s, "
         f"indicators: {(_t2 - _t1).total_seconds():.2f}s"
     )
-
-    # Auto-update actual prices for predictions older than 15 minutes
-    if 'performance_tracker' in st.session_state:
-        tracker = st.session_state['performance_tracker']
-        updated_count = update_actual_prices(tracker, df_raw)
-        if updated_count > 0:
-            save_tracker_data(tracker)
-            logger.info(f"Auto-updated {updated_count} predictions with actual prices")
-
-    # Handle manual update trigger
-    if st.session_state.get('trigger_manual_update', False):
-        if 'performance_tracker' in st.session_state:
-            tracker = st.session_state['performance_tracker']
-            _current_price = df_raw['Close'].iloc[-1]
-            updated = manual_update_all_actual_prices(tracker, _current_price)
-            if updated > 0:
-                save_tracker_data(tracker)
-                st.session_state['performance_tracker'] = tracker
-                st.success(f"Updated {updated} predictions with actual prices.")
-                st.info("Refresh to see updated metrics.")
-            else:
-                st.info("All predictions already have actual prices.")
-        st.session_state['trigger_manual_update'] = False
 
     # ===== HEADER ===== (Quiet Quant: hero strip + page header)
     current_price = df_raw['Close'].iloc[-1]
@@ -1476,7 +885,7 @@ You will receive alerts here.
     )
     st.markdown(
         styles.hero_strip(
-            brand_label="BTC · LSTM PREDICTOR · 15M",
+            brand_label="BTC · 15M FORECASTER",
             logo_b64=logo_b64,
             status_html=status_html,
         ),
@@ -1509,8 +918,8 @@ You will receive alerts here.
                 logger.info(f"Alerts sent: {', '.join(alerts_sent)}")
 
     # VIEW SWITCHER — each view only fetches what it renders.
-    # Seeded through Session State (not `default=`) because the sidebar's backtest
-    # handler also writes this key; mixing both makes Streamlit warn.
+    # Seeded through Session State (not `default=`) so the selection survives the
+    # widget being skipped on runs that return early.
     st.session_state.setdefault("qq_view", "Forecast")
     view = st.segmented_control(
         "View", VIEWS, key="qq_view",
@@ -1525,6 +934,8 @@ You will receive alerts here.
             intel_views.render_liquidity()
         elif view == "Toolkit":
             intel_views.render_toolkit(current_price)
+        elif view == "Macro":
+            macro_view.render_macro()
         render_footer()
         return
 
@@ -1537,8 +948,9 @@ You will receive alerts here.
         styles.page_header(
             eyebrow_text="Bitcoin · 15-minute intraday",
             title="Intraday price forecast.",
-            subtitle="A long short-term memory network conditioned on RSI and MACD features, "
-                     "trained to project the next 15-minute closing price.",
+            subtitle="Gradient-boosted trees read price, volatility and Binance order flow to "
+                     "estimate the chance of a higher next close and the range it will likely "
+                     "land in.",
             meta_html=meta_html,
         ),
         unsafe_allow_html=True,
@@ -1659,313 +1071,35 @@ You will receive alerts here.
         """, unsafe_allow_html=True)
 
 
-    # ===== LSTM FORECAST =====
+    # ===== FORECAST =====
+    # Automatic and deterministic per candle: it is computed from finished candles
+    # only, so every visitor sees the same forecast and it is logged without a button.
     st.markdown(
-        styles.section_header("LSTM forecast",
+        styles.section_header("Next-candle forecast",
                               f"+15 MIN HORIZON · {next_candle_time.strftime('%H:%M UTC')}"),
         unsafe_allow_html=True,
     )
-
-    # Prediction CTA — primary button on the left, terse caption on the right
-    cta_col, cta_hint = st.columns([1, 3], gap="medium")
-    with cta_col:
-        run_prediction = st.button("Run prediction", width="stretch", type="primary")
-    with cta_hint:
-        st.markdown(
-            f'<div style="padding-top:9px; font-family:var(--qq-font-mono); font-size:12px; '
-            f'color:var(--qq-text-muted);">'
-            f'Projects the <span style="color:var(--qq-text-primary);">'
-            f'{next_candle_time.strftime("%H:%M UTC")}</span> close from the last 60 candles · '
-            f'inference ≈ 1s'
-            f'</div>',
-            unsafe_allow_html=True,
-        )
-
-    # Prediction action handler — logic preserved verbatim from original.
-    if run_prediction:
-        is_valid, validation_msg = validate_data_for_prediction(df_raw, min_rows=60)
-
-        if not is_valid:
-            st.error(validation_msg)
-            st.warning("Try **Force refresh data** in the sidebar to pull the latest candles.")
+    macro_view.render_event_risk()
+    if model is None:
+        forecast_view.render_unavailable(f"The model file couldn't be loaded: {model_err}.")
+    else:
+        forecast, forecast_err = compute_forecast(model, df_raw)
+        if forecast is None:
+            forecast_view.render_unavailable(forecast_err)
         else:
-            try:
-                with st.spinner("Running LSTM inference…"):
-                    pred_price, conf, scenarios = predict_next_price(df_model, model, scaler)
+            log_html = record_forecast(forecast, model.version)
+            send_forecast_alert(forecast)
+            forecast_view.render_forecast(forecast, current_price, log_html, model.meta.get("lean"))
 
-                    if pred_price:
-                        diff = pred_price - current_price
-                        pct_diff = (diff / current_price) * 100
+    # ===== TRACK RECORD =====
+    record, record_err = load_track_record(config.FORECASTER_VERSION)
+    track_record_view.render(record, record_err, config.TRACK_RECORD_TABLE_ROWS,
+                             lean_threshold=model.lean_threshold if model else None)
 
-                        st.session_state['last_pred'] = {
-                            'price': pred_price, 'conf': conf, 'scenarios': scenarios,
-                            'diff': diff, 'pct': pct_diff
-                        }
-
-                        # Track for performance monitoring
-                        tracker = st.session_state.get('performance_tracker', {
-                            'predictions': [], 'correct': 0, 'last_actual_price': None
-                        })
-                        tracker['predictions'].append({
-                            'timestamp':       datetime.now(),
-                            'predicted_price': pred_price,
-                            'current_price':   current_price,
-                            'direction':       'up' if diff > 0 else 'down',
-                        })
-                        st.session_state['performance_tracker'] = tracker
-                        save_tracker_data(tracker)
-                        logger.info(f"Prediction tracked: ${pred_price:,.2f}")
-                        logger.info(f"Tracker state: {len(tracker['predictions'])} predictions")
-
-                        # Telegram alert for prediction (if enabled)
-                        if st.session_state.get('alert_settings', {}).get('prediction', False):
-                            bot_token = st.session_state.get('telegram_bot_token', '')
-                            chat_id   = st.session_state.get('telegram_chat_id', '')
-                            if bot_token and chat_id:
-                                direction  = "NAIK" if diff > 0 else "TURUN"
-                                conf_level = ("TINGGI" if conf >= 70
-                                              else "SEDANG" if conf >= 55
-                                              else "RENDAH")
-                                pred_time  = (datetime.now() + timedelta(minutes=15)).strftime('%H:%M')
-
-                                pred_msg = f"""
-<b>LSTM PREDICTION ALERT</b>
-
-Current Price: ${current_price:,.2f}
-Predicted Price: ${pred_price:,.2f}
-
-Change: {direction} {abs(pct_diff):.2f}%
-Difference: ${abs(diff):,.2f}
-
-Confidence: {conf_level} ({conf:.1f}%)
-
-Scenarios:
-  • Best: ${scenarios['best']:,.2f}
-  • Likely: ${scenarios['likely']:,.2f}
-  • Worst: ${scenarios['worst']:,.2f}
-
-Prediction Time: {pred_time} UTC
-
-Disclaimer: For reference only, not financial advice.
-"""
-                                send_telegram_message(bot_token, chat_id, pred_msg)
-                    else:
-                        st.error("Model failed to produce a prediction. Please try again.")
-
-            except Exception as e:
-                st.error(f"Prediction error: {str(e)}")
-                st.warning(
-                    "**Troubleshooting**\n"
-                    "1. Confirm `model_bitcoin_v1_4features.keras` is present.\n"
-                    "2. Confirm `scaler_bitcoin_v1.pkl` is present.\n"
-                    "3. Use **Force refresh data** in the sidebar."
-                )
-                import traceback
-                with st.expander("Stack trace"):
-                    st.code(traceback.format_exc())
-
-    # ----- PREDICTION RESULT PANEL (60/40) -----
-    if 'last_pred' in st.session_state:
-        res = st.session_state['last_pred']
-        is_up = res['diff'] >= 0
-        dir_variant = "up" if is_up else "down"
-        dir_icon    = ICONS["arrow_up"] if is_up else ICONS["arrow_down"]
-
-        if   res['conf'] >= 70: conf_band = ("High",   "high")
-        elif res['conf'] >= 55: conf_band = ("Medium", "mid")
-        else:                   conf_band = ("Low",    "low")
-
-        pred_time_str = (datetime.now() + timedelta(minutes=15)).strftime('%H:%M')
-
-        left_col, right_col = st.columns([3, 2], gap="large")
-
-        # --- LEFT 60% — PRIMARY PREDICTION CARD ---
-        with left_col:
-            primary_html = f"""
-                <div class="qq-card-primary" style="height:100%;">
-                    <div class="qq-eyebrow">PREDICTED CLOSE · {pred_time_str} UTC</div>
-                    <div class="qq-metric-hero">${res['price']:,.2f}</div>
-                    <div class="qq-arrow-row">
-                        <span>From <span class="qq-value-to">${current_price:,.2f}</span></span>
-                        <span class="qq-arrow">{ICONS["arrow_right"]}</span>
-                        <span>To <span class="qq-value-to">${res['price']:,.2f}</span></span>
-                    </div>
-                    <div style="margin-top:18px;">
-                        <span class="qq-pill qq-pill-{dir_variant}">
-                            <span style="display:inline-flex">{dir_icon}</span>
-                            {res['diff']:+,.2f}  ·  {res['pct']:+.2f}%
-                        </span>
-                    </div>
-                </div>
-            """
-            st.markdown(primary_html, unsafe_allow_html=True)
-
-        # --- RIGHT 40% — CONFIDENCE + SCENARIOS ---
-        with right_col:
-            scen = res['scenarios']
-            right_html = f"""
-                <div class="qq-card" style="height:100%;">
-                    <div class="qq-eyebrow">CONFIDENCE</div>
-                    <div style="display:flex; align-items:baseline; gap:10px; margin-top:6px;">
-                        <div class="qq-mono"
-                             style="font-size:28px; font-weight:600;
-                                    color:var(--qq-text-primary);
-                                    letter-spacing:-0.02em;">
-                            {res['conf']:.1f}%
-                        </div>
-                        <span class="qq-pill qq-pill-neutral">{conf_band[0]}</span>
-                    </div>
-                    {styles.meter_bar(res['conf'], conf_band[1])}
-                    <div style="margin-top:18px; padding-top:14px;
-                                border-top:1px solid var(--qq-border-subtle);">
-                        <div class="qq-eyebrow" style="margin-bottom:8px;">Scenarios</div>
-                        <div class="qq-scenario">
-                            <span class="qq-label">Bull</span>
-                            <span class="qq-value">${scen['best']:,.2f}</span>
-                        </div>
-                        <div class="qq-scenario">
-                            <span class="qq-label">Base</span>
-                            <span class="qq-value">${scen['likely']:,.2f}</span>
-                        </div>
-                        <div class="qq-scenario">
-                            <span class="qq-label">Bear</span>
-                            <span class="qq-value">${scen['worst']:,.2f}</span>
-                        </div>
-                    </div>
-                </div>
-            """
-            st.markdown(right_html, unsafe_allow_html=True)
-
-        # ----- INTERPRETATION + DISCLAIMER -----
-        direction_text = "rise" if is_up else "fall"
-        st.markdown(f"""
-            <div class="qq-card" style="margin-top:24px;">
-                <div class="qq-eyebrow" style="margin-bottom:10px;">Reading</div>
-                <div style="font-family:var(--qq-font-sans); font-size:14.5px;
-                            color:var(--qq-text-secondary); line-height:1.65;">
-                    Based on the last 60 candles of Close, RSI, MACD and Signal, the model
-                    expects price to <strong style="color:var(--qq-text-primary);">{direction_text} {abs(res['pct']):.2f}%</strong>
-                    over the next 15 minutes, landing near
-                    <strong style="color:var(--qq-text-primary);">${res['price']:,.2f}</strong> at {pred_time_str} UTC.
-                    Internal confidence is <strong style="color:var(--qq-text-primary);">{conf_band[0].lower()}</strong>
-                    ({res['conf']:.1f}%).
-                </div>
-            </div>
-
-            <div style="margin-top:14px; padding:14px 18px;
-                        border:1px solid var(--qq-border-subtle);
-                        border-left:2px solid var(--qq-warning);
-                        border-radius:var(--qq-radius-md);
-                        background:var(--qq-warning-soft);
-                        font-family:var(--qq-font-sans); font-size:12.5px;
-                        color:var(--qq-text-secondary); line-height:1.6;">
-                <strong style="color:var(--qq-text-primary);">Not financial advice.</strong>
-                A 15-minute LSTM has high variance — historical directional accuracy sits in
-                the 55–65% band. The model is blind to news, macro events, and order-book flow.
-                Treat as one signal among many.
-            </div>
-        """, unsafe_allow_html=True)
-
-
-    # ===== ACCURACY TREND =====
-    if 'performance_tracker' in st.session_state:
-        tracker_for_trend = st.session_state['performance_tracker']
-        verified_count = len([p for p in tracker_for_trend.get('predictions', [])
-                              if p.get('actual_price') is not None])
-
-        st.markdown(
-            styles.section_header("Accuracy trend",
-                                  f"{verified_count} VERIFIED · CUMULATIVE"),
-            unsafe_allow_html=True,
-        )
-
-        trend_chart = create_accuracy_trend_chart(tracker_for_trend)
-        if trend_chart:
-            st.plotly_chart(trend_chart, width="stretch",
-                            config={"displayModeBar": False})
-        else:
-            # Elegant empty state
-            st.markdown("""
-                <div style="padding:32px 28px; border:1px dashed var(--qq-border-default);
-                            border-radius:var(--qq-radius-md); text-align:center;
-                            color:var(--qq-text-muted);">
-                    <div class="qq-eyebrow" style="margin-bottom:8px;">No data yet</div>
-                    <div style="font-family:var(--qq-font-sans); font-size:13.5px;
-                                color:var(--qq-text-secondary); max-width:46ch; margin:0 auto;
-                                line-height:1.55;">
-                        Run at least two predictions and wait 15 minutes for the actual
-                        candles to land. The chart will start populating then.
-                    </div>
-                </div>
-            """, unsafe_allow_html=True)
-
-    # ===== BACKTEST RESULTS =====
-    if 'backtest_results' in st.session_state:
-        bt_results = st.session_state['backtest_results']
-        if bt_results.get('v1'):
-            v1 = bt_results['v1']
-
-            st.markdown(
-                styles.section_header("Backtest",
-                                      f"{v1['total_predictions']:,} HISTORICAL CANDLES"),
-                unsafe_allow_html=True,
-            )
-
-            # 4-stat panel: directional · MAE · RMSE · sample
-            # Directional uses a progress bar so the headline number breathes.
-            st.markdown(f"""
-                <div class="qq-card-primary" style="padding:24px 28px;">
-                    <div class="qq-eyebrow">DIRECTIONAL ACCURACY</div>
-                    <div style="display:flex; align-items:baseline; gap:12px; margin:8px 0 4px 0;">
-                        <div class="qq-mono"
-                             style="font-size:42px; font-weight:600;
-                                    color:var(--qq-text-primary);
-                                    letter-spacing:-0.02em;">
-                            {v1['directional_accuracy']:.2f}%
-                        </div>
-                        <span class="qq-pill qq-pill-neutral">{v1['total_predictions']:,} samples</span>
-                    </div>
-                    {styles.meter_bar(v1['directional_accuracy'])}
-                </div>
-
-                <div style="display:grid;
-                            grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));
-                            gap:16px; margin-top:16px;">
-                    <div class="qq-card">
-                        <div class="qq-eyebrow">MAE</div>
-                        <div class="qq-mono" style="font-size:22px; font-weight:600;
-                                                    color:var(--qq-text-primary); margin-top:8px;
-                                                    letter-spacing:-0.01em;">
-                            ${v1['mae']:,.2f}
-                        </div>
-                    </div>
-                    <div class="qq-card">
-                        <div class="qq-eyebrow">RMSE</div>
-                        <div class="qq-mono" style="font-size:22px; font-weight:600;
-                                                    color:var(--qq-text-primary); margin-top:8px;
-                                                    letter-spacing:-0.01em;">
-                            ${v1['rmse']:,.2f}
-                        </div>
-                    </div>
-                    <div class="qq-card">
-                        <div class="qq-eyebrow">MEDIAN ERROR</div>
-                        <div class="qq-mono" style="font-size:22px; font-weight:600;
-                                                    color:var(--qq-text-primary); margin-top:8px;
-                                                    letter-spacing:-0.01em;">
-                            ${v1['median_error']:,.2f}
-                        </div>
-                    </div>
-                    <div class="qq-card">
-                        <div class="qq-eyebrow">ERROR RANGE</div>
-                        <div class="qq-mono" style="font-size:14px; font-weight:500;
-                                                    color:var(--qq-text-secondary); margin-top:10px;
-                                                    line-height:1.5;">
-                            min ${v1['min_error']:,.2f}<br/>
-                            max ${v1['max_error']:,.2f}
-                        </div>
-                    </div>
-                </div>
-            """, unsafe_allow_html=True)
+    # ===== MODEL CARD =====
+    if model is not None:
+        forecast_view.render_model_card(model, datetime.now(timezone.utc),
+                                        config.FORECASTER_STALE_DAYS)
 
     render_footer()
 

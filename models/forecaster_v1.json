@@ -1,0 +1,109 @@
+{
+  "version": "gbm-q-v1",
+  "trained_until": "2026-12-11T14:00:00+00:00",
+  "features": [
+    "ret_1",
+    "ret_2",
+    "ret_4",
+    "ret_8",
+    "ret_16",
+    "ret_32",
+    "ret_96",
+    "vol_8",
+    "vol_32",
+    "vol_96",
+    "vol_ratio",
+    "range",
+    "range_8",
+    "body",
+    "taker",
+    "taker_4",
+    "taker_16",
+    "volume_z",
+    "trades_z",
+    "rsi",
+    "macd",
+    "macd_hist",
+    "dist_ema21",
+    "dist_ema55",
+    "dist_ema200",
+    "hour_sin",
+    "hour_cos",
+    "dow"
+  ],
+  "trained_at": "2026-12-11T14:36:51+00:00",
+  "data_start": "2024-06-01T00:00:00+00:00",
+  "rows": 88666,
+  "walk_forward": [
+    {
+      "n": 2875,
+      "hit_rate": 0.5262608695652173,
+      "hit_ci": [
+        0.508,
+        0.5445
+      ],
+      "majority_rate": 0.5022608695652174,
+      "top_hit_rate": 0.5356521739130434,
+      "top_n": 575,
+      "brier_skill": 0.0025965662042751747,
+      "interval_coverage": 0.8149565217391305,
+      "interval_width_pct": 0.35375863161702986,
+      "mae_skill": 0.0018621971112771085,
+      "start": "2026-09-12",
+      "end": "2026-10-12"
+    },
+    {
+      "n": 2879,
+      "hit_rate": 0.5224036123654047,
+      "hit_ci": [
+        0.5041,
+        0.5406
+      ],
+      "majority_rate": 0.5154567558179923,
+      "top_hit_rate": 0.5329861111111112,
+      "top_n": 576,
+      "brier_skill": 0.0004917132093390508,
+      "interval_coverage": 0.8127822160472387,
+      "interval_width_pct": 0.3651698748248813,
+      "mae_skill": 0.0011462667664023929,
+      "start": "2026-10-12",
+      "end": "2026-11-11"
+    },
+    {
+      "n": 2877,
+      "hit_rate": 0.5168578380257213,
+      "hit_ci": [
+        0.4986,
+        0.5351
+      ],
+      "majority_rate": 0.5272853667014251,
+      "top_hit_rate": 0.5225694444444444,
+      "top_n": 576,
+      "brier_skill": -0.002661019266448905,
+      "interval_coverage": 0.7747653806047967,
+      "interval_width_pct": 0.6472581330907344,
+      "mae_skill": 0.00039062657899824327,
+      "start": "2026-11-11",
+      "end": "2026-12-11"
+    }
+  ],
+  "lean": {
+    "threshold": 0.04444836180261291,
+    "share": 0.2,
+    "n": 1727,
+    "hit_rate": 0.5321366531557614,
+    "hit_ci": [
+      0.5086,
+      0.5556
+    ],
+    "majority_rate": 0.51349785656355
+  },
+  "hyperparameters": {
+    "max_iter": 250,
+    "learning_rate": 0.03,
+    "max_leaf_nodes": 15,
+    "min_samples_leaf": 1500,
+    "l2_regularization": 5.0,
+    "random_state": 7
+  }
+}

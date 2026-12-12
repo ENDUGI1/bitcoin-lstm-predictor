@@ -18,9 +18,7 @@ from plotly.subplots import make_subplots
 
 import market_intel as mi
 import styles
-from styles import ICONS, PLOTLY_AXIS, PLOTLY_MONO, PLOTLY_THEME, TOKENS
-
-CHART_CONFIG = {"displayModeBar": False}
+from styles import ICONS, PLOTLY_MONO, TOKENS
 
 # Single-hue terracotta ramp, monotone in lightness (validated: hue spread 5°).
 # Zero is transparent so empty price space reads as "nothing here". Stops are
@@ -85,24 +83,6 @@ def _ordinal(n: int) -> str:
 
 def _eyebrow_row(text: str, top: int = 28):
     _md(f'<div class="qq-eyebrow" style="margin:{top}px 0 12px 0;">{text}</div>')
-
-
-def _layout(height, show_legend=False, **extra):
-    lay = {**PLOTLY_THEME, "height": height, "showlegend": show_legend}
-    lay.update(extra)
-    return lay
-
-
-def _style_axes(fig):
-    """Apply the shared axis style to every axis (works for plain and subplot figures)."""
-    fig.update_xaxes(**PLOTLY_AXIS)
-    fig.update_yaxes(**PLOTLY_AXIS)
-
-
-def _style_titles(fig):
-    """Subplot titles as left-aligned mono eyebrows. Call right after make_subplots."""
-    fig.update_annotations(font=dict(family=PLOTLY_MONO, size=10, color=TOKENS["text_muted"]),
-                           xanchor="left", x=0)
 
 
 def _band_label(fig, text, y, row, col=1):
@@ -258,7 +238,7 @@ def _fig_fng(fng: pd.DataFrame, price: pd.Series | None, days):
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
                         row_heights=[0.4, 0.6],
                         subplot_titles=("BTC PRICE  ·  USD", "FEAR & GREED INDEX"))
-    _style_titles(fig)
+    styles.style_subplot_titles(fig)
     x = _naive_utc(f.index)
     if price is not None:
         p = price.reindex(f.index)
@@ -279,12 +259,12 @@ def _fig_fng(fng: pd.DataFrame, price: pd.Series | None, days):
                   row=2, col=1)
     _band_label(fig, "EXTREME GREED", 87, row=2)
     _band_label(fig, "EXTREME FEAR", 12, row=2)
-    _style_axes(fig)
+    styles.style_axes(fig)
     fig.update_yaxes(tickprefix="$", row=1, col=1)
     if days is None or days > 400:
         fig.update_yaxes(type="log", row=1, col=1)
     fig.update_yaxes(range=[0, 100], tickvals=[0, 25, 50, 75, 100], row=2, col=1)
-    fig.update_layout(**_layout(440))
+    fig.update_layout(**styles.chart_layout(440))
     return fig
 
 
@@ -313,7 +293,7 @@ def _section_sentiment(fng, err, oc):
         win = _segmented("Fear & Greed window", ["90D", "1Y", "All"], "1Y", "fng_window")
         days = {"90D": 90, "1Y": 365, "All": None}[win]
         st.plotly_chart(_fig_fng(fng, oc["price"] if oc is not None else None, days),
-                        width="stretch", config=CHART_CONFIG)
+                        width="stretch", config=styles.CHART_CONFIG)
 
     if oc is None:
         return
@@ -350,7 +330,7 @@ def _fig_mvrv(oc: pd.DataFrame, years):
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
                         row_heights=[0.5, 0.5],
                         subplot_titles=("BTC PRICE  ·  LOG SCALE", "MVRV RATIO"))
-    _style_titles(fig)
+    styles.style_subplot_titles(fig)
     x = _naive_utc(d.index)
     fig.add_trace(go.Scatter(x=x, y=d["price"], mode="lines", name="BTC price",
                              line=dict(color=TOKENS["text_secondary"], width=1.3),
@@ -378,10 +358,10 @@ def _fig_mvrv(oc: pd.DataFrame, years):
     lo = max(0.0, min(0.4, float(d["mvrv"].min()) * 0.9))
     _band_label(fig, "BELOW 1 · PRICE UNDER COST BASIS", (lo + 1) / 2, row=2)
     _band_label(fig, "ABOVE 3 · HISTORICALLY OVERHEATED", min(top, 3.6), row=2)
-    _style_axes(fig)
+    styles.style_axes(fig)
     fig.update_yaxes(type="log", tickprefix="$", row=1, col=1)
     fig.update_yaxes(range=[lo, top], row=2, col=1)
-    fig.update_layout(**_layout(500, show_legend=True, legend=dict(
+    fig.update_layout(**styles.chart_layout(500, show_legend=True, legend=dict(
         orientation="h", y=1.07, x=1, xanchor="right", bgcolor="rgba(0,0,0,0)",
         font=dict(family=PLOTLY_MONO, size=10, color=TOKENS["text_muted"]))))
     # Only the price-panel traces belong in the legend.
@@ -435,7 +415,7 @@ def _section_valuation(oc, err, mvrv_now, mvrv_pct, mayer_now):
 
     win = _segmented("MVRV window", ["1Y", "4Y", "All"], "All", "mvrv_window")
     st.plotly_chart(_fig_mvrv(oc, {"1Y": 1, "4Y": 4, "All": None}[win]),
-                    width="stretch", config=CHART_CONFIG)
+                    width="stretch", config=styles.CHART_CONFIG)
 
     _eyebrow_row("What followed, historically · BTC forward return by MVRV zone")
     sample = _segmented("MVRV sample", ["Since 2014", "Full history"], "Since 2014", "mvrv_sample")
@@ -481,7 +461,7 @@ def _fig_oi(oi: pd.DataFrame, src: str, k1h: pd.DataFrame | None):
                         row_heights=[0.5, 0.5],
                         subplot_titles=("BTC PRICE  ·  1H CLOSE",
                                         f"OPEN INTEREST  ·  {src.upper()} BTC CONTRACTS  ·  USD"))
-    _style_titles(fig)
+    styles.style_subplot_titles(fig)
     if k1h is not None:
         p = k1h["Close"].loc[oi.index[0]:]
         fig.add_trace(go.Scatter(x=_naive_utc(p.index), y=p.values, mode="lines",
@@ -490,10 +470,10 @@ def _fig_oi(oi: pd.DataFrame, src: str, k1h: pd.DataFrame | None):
     fig.add_trace(go.Scatter(x=_naive_utc(oi.index), y=oi["oi_usd"] / 1e9, mode="lines",
                              line=dict(color=TOKENS["text_primary"], width=1.4),
                              hovertemplate="$%{y:.2f}B<extra>Open interest</extra>"), row=2, col=1)
-    _style_axes(fig)
+    styles.style_axes(fig)
     fig.update_yaxes(tickprefix="$", row=1, col=1)
     fig.update_yaxes(tickprefix="$", ticksuffix="B", row=2, col=1)
-    fig.update_layout(**_layout(420))
+    fig.update_layout(**styles.chart_layout(420))
     return fig
 
 
@@ -594,7 +574,7 @@ def _section_derivatives(dv, dv_err, oi_pack, oi_err, ls_pack, ls_err, k1h):
     if oi_pack is not None:
         _eyebrow_row("Open interest · last 30 days")
         st.plotly_chart(_fig_oi(oi_pack[0], oi_pack[1], k1h), width="stretch",
-                        config=CHART_CONFIG)
+                        config=styles.CHART_CONFIG)
         _md(styles.note("Rising open interest with rising price means new longs are driving the "
                         "move; rising open interest into falling price means new shorts. Falling "
                         "open interest is positions closing, often through liquidations."))
@@ -636,12 +616,12 @@ def _fig_liquidation(h: dict):
                   annotation_font=dict(family=PLOTLY_MONO, size=10, color=TOKENS["text_secondary"]),
                   row=1, col=2)
 
-    _style_axes(fig)
+    styles.style_axes(fig)
     span = max(ref - h["low"].min(), h["high"].max() - ref, ref * 0.06) * 1.25
     y_lo, y_hi = max(c[0], ref - span), min(c[-1], ref + span)
     fig.update_yaxes(range=[y_lo, y_hi], tickprefix="$", tickformat=",.0f", row=1, col=1)
     fig.update_xaxes(tickformat=".0%", showgrid=False, row=1, col=2)
-    fig.update_layout(**_layout(
+    fig.update_layout(**styles.chart_layout(
         560, show_legend=True, hovermode="closest", bargap=0.1,
         legend=dict(orientation="h", y=1.03, x=0, xanchor="left", yanchor="bottom",
                     bgcolor="rgba(0,0,0,0)",
@@ -663,10 +643,10 @@ def _fig_depth(dp: dict):
     fig.add_hline(y=mid, line_width=1, line_dash="dot", line_color=TOKENS["border_strong"],
                   annotation_text=f"MID ${mid:,.0f}", annotation_position="top right",
                   annotation_font=dict(family=PLOTLY_MONO, size=10, color=TOKENS["text_secondary"]))
-    _style_axes(fig)
+    styles.style_axes(fig)
     fig.update_yaxes(tickprefix="$", tickformat=",.0f")
     fig.update_xaxes(tickprefix="$", ticksuffix="M", title=dict(text="Resting notional per bucket"))
-    fig.update_layout(**_layout(
+    fig.update_layout(**styles.chart_layout(
         460, show_legend=True, hovermode="closest", bargap=0.12,
         legend=dict(orientation="h", y=1.02, x=0, xanchor="left", yanchor="bottom",
                     bgcolor="rgba(0,0,0,0)",
@@ -793,7 +773,7 @@ def _section_liquidation_heatmap(data: LiquidityData):
     if heat is None:
         _unavailable("Binance spot klines", data.heat_err)
         return
-    st.plotly_chart(_fig_liquidation(heat), width="stretch", config=CHART_CONFIG)
+    st.plotly_chart(_fig_liquidation(heat), width="stretch", config=styles.CHART_CONFIG)
 
     tiers = " · ".join(f"{lev}× {share:.0%}" for lev, share in heat["tiers"])
     weighting = ("the rise in open interest each hour (OKX history), so only freshly opened "
@@ -821,7 +801,7 @@ def _section_order_book(data: LiquidityData):
 
     left, right = st.columns([3, 2], gap="large")
     with left:
-        st.plotly_chart(_fig_depth(dp), width="stretch", config=CHART_CONFIG)
+        st.plotly_chart(_fig_depth(dp), width="stretch", config=styles.CHART_CONFIG)
     with right:
         _eyebrow_row("Imbalance by distance from mid", top=8)
         _md(styles.table(
