@@ -1,0 +1,5 @@
+{
+  "15m": {"version": "gbm-q-v1", "artifact": "models/forecaster_v1.joblib"},
+  "1h": {"version": "gbm-q-v1-1h", "artifact": "models/forecaster_1h_v1.joblib"},
+  "4h": {"version": "gbm-q-v1-4h", "artifact": "models/forecaster_4h_v1.joblib"}
+}

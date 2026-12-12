@@ -3,12 +3,18 @@
     python scripts/train_forecaster.py                   # the 15-minute model
     python scripts/train_forecaster.py --timeframe 4h    # one timeframe (15m, 1h, 4h)
     python scripts/train_forecaster.py --timeframe all   # every timeframe
+    python scripts/train_forecaster.py --timeframe all --release --summary out.md
 
 Steps per timeframe: download finished BTCUSDT candles from Binance, score a
 walk-forward evaluation (each fold trained only on data before it), then fit
 the final model on everything and save it. Re-run it to refresh the models;
 the edge on short-horizon returns is small and fades, so stale models should
 be retrained. Data window, fold length and leaf size come from ``timeframes``.
+
+Without ``--release`` the current model file is overwritten in place (for
+experiments). With it, each candidate gets the next version and file name, has
+to pass the quality gate in ``release``, and only then replaces the live model
+in ``models/registry.json``; the monthly ``retrain`` workflow runs it this way.
 """
 import argparse
 import os
@@ -20,13 +26,20 @@ sys.path.insert(0, ROOT)
 
 import config  # noqa: E402
 import forecaster as fc  # noqa: E402
+import release  # noqa: E402
 import timeframes  # noqa: E402
 
+RELEASE_NOTE = (
+    "Each candidate was walk-forward tested on data it never trained on and had to pass the "
+    "quality gate in `release.py`. Merging makes the proposed versions live; each starts a fresh "
+    "track record, and the previous model files are removed (they stay in the git history).")
 
-def train_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None) -> None:
+
+def fit_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None, version: str) -> fc.Forecaster:
+    """Download, score a walk-forward evaluation, then fit on everything. Nothing is saved."""
     first = datetime.fromisoformat(start or tf.train_start).replace(tzinfo=timezone.utc)
     params = {**fc.HYPERPARAMS, "min_samples_leaf": tf.min_samples_leaf}
-    print(f"\n=== {tf.name} ({tf.version}) ===")
+    print(f"\n=== {tf.name} ({version}) ===")
     print(f"Downloading BTCUSDT {tf.key} candles since {first:%Y-%m-%d} ...")
     df = fc.download_klines(config.BINANCE_BASE_URL, first, interval=tf.key)
     print(f"  {len(df):,} finished candles, {df.index[0]:%Y-%m-%d} -> {df.index[-1]:%Y-%m-%d %H:%M} UTC")
@@ -46,19 +59,43 @@ def train_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None) -> 
           f"{lean['hit_ci'][1]:.3f}) vs {lean['majority_rate']:.3f} always-majority")
 
     print("Training the final model on all candles ...")
-    model = fc.train(df, version=tf.version, candle=tf.candle, hyperparams=params, meta={
+    model = fc.train(df, version=version, candle=tf.candle, hyperparams=params, meta={
         "timeframe": tf.key,
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "data_start": df.index[0].isoformat(), "rows": len(df),
-        "walk_forward": results, "lean": lean, "hyperparameters": params,
+        "walk_forward": results, "lean": lean, "reliability": fc.reliability(oos),
+        "hyperparameters": params,
     })
-    out = os.path.join(ROOT, tf.artifact)
+    return model
+
+
+def _card(artifact: str) -> str:
+    return os.path.splitext(artifact)[0] + ".json"
+
+
+def save_model(model: fc.Forecaster, artifact: str) -> None:
+    out = os.path.join(ROOT, artifact)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     model.save(out)
-    card = os.path.splitext(out)[0] + ".json"
-    fc.write_model_card(card, model)
-    print(f"Saved {tf.artifact} ({os.path.getsize(out) / 1e6:.1f} MB) and "
-          f"{os.path.relpath(card, ROOT)}; trained until {model.trained_until}")
+    fc.write_model_card(_card(out), model)
+    print(f"Saved {artifact} ({os.path.getsize(out) / 1e6:.1f} MB) and its model card; "
+          f"trained until {model.trained_until}")
+
+
+def release_timeframe(tf: timeframes.Timeframe, folds: int, start: str | None, registry: dict) -> str:
+    """Train the next version; if it passes the gate, save it and point the registry at it."""
+    version, artifact = timeframes.next_release(tf)
+    model = fit_timeframe(tf, folds, start, version)
+    gate = release.check(model.meta)
+    if gate.passed:
+        save_model(model, artifact)
+        for old in (tf.artifact, _card(tf.artifact)):
+            path = os.path.join(ROOT, old)
+            if os.path.exists(path):
+                os.remove(path)
+        registry[tf.key] = {"version": version, "artifact": artifact}
+    print("Gate:", "passed" if gate.passed else "failed: " + "; ".join(gate.failures))
+    return release.summary_line(tf.key, version, gate)
 
 
 def main() -> None:
@@ -67,10 +104,24 @@ def main() -> None:
                     choices=[tf.key for tf in timeframes.TIMEFRAMES] + ["all"])
     ap.add_argument("--folds", type=int, default=3)
     ap.add_argument("--start", help="first candle (UTC date); defaults to the timeframe's")
+    ap.add_argument("--release", action="store_true",
+                    help="train the next version behind the quality gate and update the registry")
+    ap.add_argument("--summary", help="with --release: write a Markdown summary to this file")
     args = ap.parse_args()
     chosen = timeframes.TIMEFRAMES if args.timeframe == "all" else (timeframes.get(args.timeframe),)
-    for tf in chosen:
-        train_timeframe(tf, args.folds, args.start)
+    if not args.release:
+        for tf in chosen:
+            save_model(fit_timeframe(tf, args.folds, args.start, tf.version), tf.artifact)
+        return
+    registry = timeframes.load_registry()
+    lines = [release_timeframe(tf, args.folds, args.start, registry) for tf in chosen]
+    timeframes.save_registry(registry)
+    summary = "\n".join(["## Retrained forecasters", "", RELEASE_NOTE, "", release.SUMMARY_HEADER, *lines,
+                         "", "Not financial advice."])
+    print("\n" + summary)
+    if args.summary:
+        with open(args.summary, "w", encoding="utf-8") as f:
+            f.write(summary + "\n")
 
 
 if __name__ == "__main__":

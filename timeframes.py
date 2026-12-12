@@ -2,8 +2,11 @@
 
 Every timeframe runs the same recipe (``forecaster``) on its own Binance
 candles. Each keeps its own track-record key, so their records never mix.
-The 15-minute entry keeps the original key and artifact path, so its history
-carries on.
+
+Which model is live, its version (the track-record key) and its file, is data,
+not code: ``models/registry.json``. A release (``scripts/train_forecaster.py
+--release``) bumps the version, writes the new file and updates the registry,
+so a retrained model starts a fresh record instead of inheriting the old one's.
 
 How each is trained:
 
@@ -15,8 +18,14 @@ How each is trained:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+import os
+import re
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from typing import Mapping, Sequence
+
+REGISTRY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "registry.json")
 
 
 @dataclass(frozen=True)
@@ -43,20 +52,64 @@ class Timeframe:
         return f"{hours} HOUR{'S' if hours > 1 else ''}"
 
 
-TIMEFRAMES: tuple[Timeframe, ...] = (
-    Timeframe("15m", "15-minute", 15, "gbm-q-v1", "models/forecaster_v1.joblib",
-              train_start="2024-06-01", fold_days=30, min_samples_leaf=1500),
-    Timeframe("1h", "1-hour", 60, "gbm-q-v1-1h", "models/forecaster_1h_v1.joblib",
-              train_start="2020-01-01", fold_days=90, min_samples_leaf=300),
-    Timeframe("4h", "4-hour", 240, "gbm-q-v1-4h", "models/forecaster_4h_v1.joblib",
-              train_start="2018-01-01", fold_days=180, min_samples_leaf=100),
+# How each timeframe is trained. Version and artifact come from the registry.
+_SPECS: tuple[Timeframe, ...] = (
+    Timeframe("15m", "15-minute", 15, "", "", train_start="2024-06-01", fold_days=30, min_samples_leaf=1500),
+    Timeframe("1h", "1-hour", 60, "", "", train_start="2020-01-01", fold_days=90, min_samples_leaf=300),
+    Timeframe("4h", "4-hour", 240, "", "", train_start="2018-01-01", fold_days=180, min_samples_leaf=100),
 )
+
+
+def load_registry(path: str = REGISTRY_PATH) -> dict[str, dict]:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_registry(registry: Mapping[str, Mapping], path: str = REGISTRY_PATH) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("{\n" + ",\n".join(f'  "{k}": {json.dumps(dict(v))}' for k, v in registry.items()) + "\n}\n")
+
+
+def build(registry: Mapping[str, Mapping]) -> tuple[Timeframe, ...]:
+    """The timeframes with each one's live version and artifact filled in."""
+    missing = [s.key for s in _SPECS if s.key not in registry]
+    if missing:
+        raise ValueError(f"model registry has no entry for {missing}")
+    return tuple(replace(s, version=registry[s.key]["version"], artifact=registry[s.key]["artifact"])
+                 for s in _SPECS)
+
+
+def _bump(text: str, pattern: str) -> str:
+    match = re.search(pattern, text)
+    if not match:
+        raise ValueError(f"no version number in {text!r}")
+    start, end = match.span(1)
+    return f"{text[:start]}{int(match.group(1)) + 1}{text[end:]}"
+
+
+def next_release(tf: Timeframe) -> tuple[str, str]:
+    """(version, artifact) for the next model of a timeframe: gbm-q-v1-1h → gbm-q-v2-1h."""
+    return _bump(tf.version, r"-v(\d+)"), _bump(tf.artifact, r"_v(\d+)\.joblib$")
+
+
+def live(path: str = REGISTRY_PATH) -> tuple[Timeframe, ...]:
+    """The timeframes as the registry reads right now.
+
+    A long-running process (the Streamlit app) calls this every run, so a
+    merged release takes effect without a restart; ``TIMEFRAMES`` is fixed at
+    import and suits one-shot scripts.
+    """
+    return build(load_registry(path))
+
+
+TIMEFRAMES: tuple[Timeframe, ...] = live()
 DEFAULT = TIMEFRAMES[0]
-_BY_KEY = {tf.key: tf for tf in TIMEFRAMES}
 
 
-def get(key: str) -> Timeframe:
-    try:
-        return _BY_KEY[key]
-    except KeyError:
-        raise ValueError(f"unknown timeframe {key!r}; expected one of {sorted(_BY_KEY)}") from None
+def get(key: str, among: Sequence[Timeframe] | None = None) -> Timeframe:
+    """The timeframe with this key, from ``among`` (defaults to ``TIMEFRAMES``)."""
+    pool = TIMEFRAMES if among is None else among
+    for tf in pool:
+        if tf.key == key:
+            return tf
+    raise ValueError(f"unknown timeframe {key!r}; expected one of {sorted(t.key for t in pool)}")

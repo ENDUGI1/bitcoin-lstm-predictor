@@ -301,3 +301,32 @@ def test_model_card_describes_the_shipped_model(shipped):
 
     assert (card["version"], card["trained_until"]) == (model.version, model.trained_until)
     assert card["features"] == list(model.features)
+
+
+# ---------- calibration ----------
+
+def test_reliability_bins_hold_equal_calls_and_skip_unchanged_closes():
+    oos = pd.DataFrame({"p_up": [0.40, 0.42, 0.45, 0.55, 0.58, 0.60, 0.50],
+                        "y":    [-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 0.0]})   # the last close is unchanged
+
+    table = fc.reliability(oos, bins=2)
+
+    assert [b["n"] for b in table] == [3, 3]
+    assert table[0]["p_mean"] == pytest.approx((0.40 + 0.42 + 0.45) / 3)
+    assert table[0]["up_rate"] == pytest.approx(1 / 3) and table[1]["up_rate"] == pytest.approx(2 / 3)
+    assert table[0]["ci"][0] < table[0]["up_rate"] < table[0]["ci"][1]
+
+
+def test_calibration_error_is_the_call_weighted_gap():
+    table = [{"p_mean": 0.45, "up_rate": 0.40, "n": 100}, {"p_mean": 0.55, "up_rate": 0.58, "n": 300}]
+
+    assert fc.calibration_error(table) == pytest.approx((100 * 0.05 + 300 * 0.03) / 400)
+    assert fc.calibration_error([]) is None and fc.reliability(pd.DataFrame({"p_up": [], "y": []})) == []
+
+
+def test_overconfidence_needs_both_extremes_to_fall_short():
+    shrunk = [{"p_mean": 0.43, "up_rate": 0.47}, {"p_mean": 0.50, "up_rate": 0.50}, {"p_mean": 0.58, "up_rate": 0.53}]
+    one_sided = [{"p_mean": 0.43, "up_rate": 0.40}, {"p_mean": 0.58, "up_rate": 0.53}]
+
+    assert fc.overconfident_at_extremes(shrunk)
+    assert not fc.overconfident_at_extremes(one_sided) and not fc.overconfident_at_extremes(shrunk[:1])

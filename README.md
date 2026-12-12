@@ -15,7 +15,7 @@ with live data.
 &nbsp;·&nbsp;
 **[Training script](./scripts/train_forecaster.py)**
 &nbsp;·&nbsp;
-**Model cards: [15m](./models/forecaster_v1.json) · [1h](./models/forecaster_1h_v1.json) · [4h](./models/forecaster_4h_v1.json)**
+**[Model cards](./models/)** (live versions in [`registry.json`](./models/registry.json))
 
 <!--
   Drop a hero screenshot of the dashboard at `docs/hero.png` to render it here.
@@ -75,6 +75,14 @@ edges, not proven ones, and smaller than typical trading costs. A short-horizon
 close is close to a random walk, and a model that claims 60%+ on it usually has
 the future leaking into its features. Settings were chosen on the two older
 windows of each timeframe; the newest window was only a final check.
+
+**Calibration.** Grouping the test calls into tenths by the stated chance of a
+higher close and checking how often each tenth really closed higher gives an
+average gap of 2.0 points on 15m, 2.3 on 1h and 2.9 on 4h. The middle of the
+range holds up. The extremes don't: at its most confident the 1h model said
+58.7% and 51.9% happened, so the strongest calls are overconfident and are
+better read as closer to even. The Forecast view draws this as a reliability
+chart under each model card.
 
 ### Why not an LSTM
 
@@ -154,6 +162,27 @@ GitHub pauses scheduled workflows after 60 days without repository activity
 and emails a warning first; re-enable it from the *Actions* tab. Scheduled
 runs are free on public repositories.
 
+### Monthly retrain, behind a quality gate
+
+A second workflow ([`retrain.yml`](.github/workflows/retrain.yml)) retrains
+every model on the 1st of each month. Each candidate gets the next version
+(`gbm-q-v1-1h` → `gbm-q-v2-1h`) and is walk-forward tested on data it never
+trained on. It has to pass the gate in [`release.py`](release.py):
+
+- pooled hit rate above the base rate,
+- above the base rate in at least 2 of the 3 test windows,
+- the 80% range holding 75–85% of closes.
+
+The ones that pass, and the test suite run against them, become a pull request
+with the scores in its description. Nothing goes live until it is merged. A
+merged model starts a fresh track record under its new version, so the old
+model's record never gets mixed with the new one's. Which version and file are
+live is data, not code: [`models/registry.json`](models/registry.json), read on
+every run, so the dashboard switches without a restart.
+
+One-time setup: *Settings → Actions → General → Workflow permissions*, tick
+**Allow GitHub Actions to create and approve pull requests**.
+
 ### Owner console
 
 A page for the site owner only, at `?page=owner`. It is not linked from the
@@ -184,8 +213,11 @@ The dashboard has six views.
   the base rate (beating a coin flip is easy when the market trends), the
   high-conviction calls, how often the close lands inside the 80% range, and
   skill against a no-change baseline.
-- **Model card**: the walk-forward results per test window, and a reminder
-  once the model is old enough to need retraining.
+- **Model card**: the walk-forward results per test window, a reliability
+  chart (does a stated 55% close higher 55% of the time?), and a reminder once
+  the model is old enough to need retraining.
+- **Every timeframe side by side**: tested hit rate, high-conviction calls,
+  calibration gap and the live record for 15m, 1h and 4h in one table.
 - **TradingView drill-down** — opt-in embed for manual trendline / Fibonacci
   annotation (lazy-mounted so it doesn't slow first paint).
 - **Telegram alerts** — high-conviction calls and a daily brief from the
@@ -198,6 +230,10 @@ The dashboard has six views.
 - **DCA simulator**: buy a fixed amount weekly or monthly from any start date;
   shows value, BTC accumulated, average cost, the deepest point underwater, and
   how a lump sum on day one would have done instead.
+- **Smart DCA, tested**: the same plan against one that buys double while the
+  price is below its 200-week average or while MVRV is below 1, compared on
+  average cost and return (the rule puts in more money in total), with the
+  result stated either way.
 - **Halving cycles side by side**: each cycle as a multiple of its halving-day
   price, with the peak and where each stood on today's day of the cycle.
 - **Patience, measured**: for every buy day since 2014, how often holding 1 to 4
@@ -316,11 +352,11 @@ python scripts/run_forecast_job.py --dry-run --brief
 
 That trains the 15-minute model; pass `--timeframe 1h`, `--timeframe 4h` or
 `--timeframe all` for the others. Each run does the walk-forward test, trains
-the final model on everything, and writes the artifact named in
-`timeframes.py` with its model card. Patterns in short-horizon returns fade, so
-retrain roughly monthly; the dashboard reminds you after 30 days. If you change
-the features or the training, bump that timeframe's `version` in
-`timeframes.py` so the new model starts a fresh track record.
+the final model on everything, and overwrites the live artifact with its model
+card, which suits experiments. To make a release instead, add `--release`: each
+model gets the next version and file name, has to pass the quality gate, and
+only then replaces the live one in `models/registry.json`. The monthly workflow
+does exactly that.
 
 Open `http://localhost:8501`. If the page hangs on first load and you've had
 Streamlit running on this port before, the cause is almost always a stale
@@ -336,8 +372,10 @@ workarounds:
 .
 ├── app.py                            # Streamlit entry point: forecast view, sidebar, view switcher
 ├── forecaster.py                     # Features, model, walk-forward evaluation — no UI
-├── timeframes.py                     # 15m / 1h / 4h: version, artifact, training window per model
-├── forecast_view.py                  # Forecast card + model card — rendering only
+├── timeframes.py                     # 15m / 1h / 4h training settings; live version + file from models/registry.json
+├── release.py                        # Quality gate a retrained model must pass — pure checks
+├── forecast_view.py                  # Forecast card, model card, reliability chart — rendering only
+├── scoreboard.py                     # Testing vs live scores for every timeframe — no UI
 ├── forecast_job.py                   # Scheduled job: log, score, alert, daily brief — no UI
 ├── briefing.py                       # Telegram alert and daily brief text — pure functions
 ├── telegram_client.py                # Telegram Bot API transport
@@ -345,7 +383,7 @@ workarounds:
 ├── owner_view.py                     # Owner console page (?page=owner) — rendering only
 ├── market_intel.py                   # Market data + maths (fetchers, indicators, stats, models) — no UI
 ├── intel_views.py                    # Market pulse, Liquidity, Toolkit views — rendering only
-├── investor.py                       # DCA, drawdowns, holding periods, halving cycles — pure maths
+├── investor.py                       # DCA (plain and valuation-weighted), drawdowns, holding periods, cycles — pure maths
 ├── investor_view.py                  # Investor view — rendering only
 ├── track_record.py                   # Forecast storage, verification against real closes, statistics — no UI
 ├── track_record_view.py              # Track record section — rendering only
@@ -353,7 +391,7 @@ workarounds:
 ├── macro_view.py                     # Macro view + forecast event-risk warning — rendering only
 ├── styles.py                         # Quiet Quant: tokens, CSS, Plotly theme, components, SVG icons
 ├── config.py                         # Model + app parameters
-├── models/                           # One trained forecaster (.joblib) + model card (.json) per timeframe
+├── models/                           # One forecaster (.joblib) + model card (.json) per timeframe; registry.json
 ├── scripts/train_forecaster.py       # Reproducible training and walk-forward evaluation
 ├── scripts/run_forecast_job.py       # Runs the scheduled job (GitHub Actions entry point)
 ├── supabase/migrations/              # Track record schema + row-level security policies
@@ -363,6 +401,7 @@ workarounds:
 ├── tests/                            # Offline unit tests + shipped-model checks
 ├── .github/workflows/tests.yml       # CI: install pinned deps, compile, test
 ├── .github/workflows/forecast.yml    # Every 15 min: log, score, alert; daily brief
+├── .github/workflows/retrain.yml     # Monthly: retrain, gate, test, open a pull request
 └── .streamlit/
     ├── config.toml                   # Streamlit theme + server config
     └── secrets.toml.example          # Shape of the Supabase, owner and Telegram secrets

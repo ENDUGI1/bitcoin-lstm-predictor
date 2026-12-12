@@ -24,7 +24,7 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Compile app modules
-        run: python -m py_compile app.py config.py styles.py market_intel.py intel_views.py investor.py investor_view.py track_record.py track_record_view.py macro.py macro_view.py forecaster.py timeframes.py forecast_view.py forecast_job.py briefing.py telegram_client.py owner.py owner_view.py scripts/train_forecaster.py scripts/run_forecast_job.py
+        run: python -m py_compile app.py config.py styles.py market_intel.py intel_views.py investor.py investor_view.py track_record.py track_record_view.py macro.py macro_view.py forecaster.py timeframes.py forecast_view.py forecast_job.py briefing.py telegram_client.py owner.py owner_view.py scoreboard.py release.py scripts/train_forecaster.py scripts/run_forecast_job.py
 
       - name: Unit tests
         run: pytest -q

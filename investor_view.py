@@ -67,6 +67,22 @@ def _fig_dca(path: pd.DataFrame) -> go.Figure:
     return fig
 
 
+def _fig_dca_compare(plain: pd.DataFrame, smart: pd.DataFrame, rule: str) -> go.Figure:
+    """Return on what had been put in, plain DCA against the valuation rule."""
+    fig = go.Figure()
+    for path, name, colour, width in ((plain, "Plain DCA", TOKENS["text_secondary"], 1.6),
+                                      (smart, rule, TOKENS["accent"], 2.2)):
+        ret = (path["value"] / path["invested"] - 1) * 100
+        fig.add_trace(go.Scatter(x=ret.index, y=ret.values, name=name, mode="lines",
+                                 line=dict(color=colour, width=width),
+                                 hovertemplate="%{y:+.1f}%<extra>" + name + "</extra>"))
+    fig.add_hline(y=0, line_width=1, line_color=TOKENS["border_default"])
+    styles.style_axes(fig)
+    fig.update_yaxes(ticksuffix="%", title_text="Return on what had been put in")
+    fig.update_layout(**styles.chart_layout(360, show_legend=True))
+    return fig
+
+
 def _fig_cycles(paths: pd.DataFrame, today_day: int) -> go.Figure:
     current = paths.columns.max()
     fig = go.Figure()
@@ -154,7 +170,34 @@ def _snapshot(ath: inv.AthStatus, trend: inv.TrendReading | None, cycle: inv.Cyc
     _md(styles.kpi_grid(cards, columns=len(cards)))
 
 
-def _section_dca(prices: pd.Series, today: date) -> None:
+def _smart_rules(prices: pd.Series, mvrv: pd.Series) -> dict[str, pd.Series]:
+    """Valuation rules the DCA can be compared with: label → days the rule says buy more."""
+    boost = f"{inv.SMART_BOOST:g}×"
+    return {f"{boost} below the 200-week average": inv.below_200_week(prices),
+            f"{boost} when MVRV is below 1": mvrv < 1}
+
+
+def _comparison(plain: inv.DcaResult, smart: inv.DcaResult, rule: str) -> None:
+    cheaper = smart.avg_cost / plain.avg_cost - 1
+    # Average cost and return first: they are the fair comparison, and stay visible on a phone.
+    rows = [[name, _usd(r.avg_cost), _pct(r.total_return), _usd(r.invested), f"{r.btc:.4f}", _usd(r.value)]
+            for name, r in (("Plain DCA", plain), (rule, smart))]
+    _md(styles.table(["Strategy", "Average cost", "Return", "Invested", "BTC", "Value today"], rows,
+                     numeric=(1, 2, 3, 4, 5), row_classes=["", "qq-row-hl"]))
+    if smart.boosted_buys == 0:
+        verdict = "The rule never fired in this window, so both strategies bought the same way."
+    else:
+        verdict = (f"The rule bought {inv.SMART_BOOST:g}× on <strong>{smart.boosted_buys:,} of {smart.buys:,}"
+                   f"</strong> buys, putting in "
+                   f"{_usd(smart.invested - plain.invested)} more, and its average cost came out "
+                   f"<strong>{abs(cheaper):.1%} {'lower' if cheaper < 0 else 'higher'}</strong>.")
+    _md(styles.note(
+        f"{verdict} Compare average cost and return rather than value, because the rule invests more in "
+        "total. It worked in past bear markets because they ended; it needs spare cash exactly when "
+        "prices are falling, and nothing guarantees the next fall ends the same way."))
+
+
+def _section_dca(prices: pd.Series, mvrv: pd.Series, today: date) -> None:
     _md(styles.section_header("Dollar-cost averaging", "BUY A FIXED AMOUNT ON A SCHEDULE"))
     c1, c2, c3 = st.columns([1, 1, 1.2], gap="medium")
     with c1:
@@ -168,6 +211,10 @@ def _section_dca(prices: pd.Series, today: date) -> None:
         start = st.date_input("Starting", value=today - timedelta(days=4 * 365),
                               min_value=max(first, date(2012, 1, 1)),
                               max_value=today - timedelta(days=30), key="dca_start")
+
+    rules = _smart_rules(prices, mvrv)
+    rule = st.segmented_control("Compare with a valuation rule", ["Off", *rules], default="Off",
+                                key="dca_rule") or "Off"
 
     result = inv.dca(prices, float(amount), start, every=every)
     ahead = result.value >= result.lump_value
@@ -187,6 +234,12 @@ def _section_dca(prices: pd.Series, today: date) -> None:
                         "The deepest the portfolio sat below what had been put in"),
     ]
     _md(styles.kpi_grid(cards))
+    if rule != "Off":
+        smart = inv.dca(prices, float(amount), start, every=every, multiplier=inv.boost_when(rules[rule]))
+        st.plotly_chart(_fig_dca_compare(result.path, smart.path, rule), width="stretch",
+                        config=styles.CHART_CONFIG)
+        _comparison(result, smart, rule)
+        return
     st.plotly_chart(_fig_dca(result.path), width="stretch", config=styles.CHART_CONFIG)
     _md(styles.note(
         "Each buy uses that day's closing price; a buy on a day with no price moves to the next one. "
@@ -262,7 +315,7 @@ def render_investor() -> None:
     _snapshot(inv.ath_status(prices), inv.trend_reading(prices), cycle, odds)
     _md('<div style="height:8px"></div>')
     _md(styles.callout(DISCLAIMER, "warning"))
-    _section_dca(prices, now.date())
+    _section_dca(prices, oc["mvrv"], now.date())
     _section_cycles(prices, cycle)
     _section_holding(prices, ma200w, odds)
     _md(styles.source_line("SOURCE · COINMETRICS COMMUNITY API (DAILY CLOSE) · BLOCKCHAIN.INFO (BLOCK HEIGHT)"))

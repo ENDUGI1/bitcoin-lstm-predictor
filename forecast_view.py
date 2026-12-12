@@ -10,10 +10,12 @@ from __future__ import annotations
 from datetime import datetime
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 import forecaster as fc
 import styles
+from styles import TOKENS
 
 _LEAN_PILL = {
     "up":   lambda: styles.pill("Leans higher", "up", icon="arrow_up"),
@@ -142,6 +144,58 @@ def _fold_rows(folds: list[dict]) -> list[list[str]]:
             for f in folds]
 
 
+def _fig_reliability(table: list[dict]) -> go.Figure:
+    """Predicted chance of a higher close against how often it happened, with 95% intervals."""
+    x = [b["p_mean"] for b in table]
+    y = [b["up_rate"] for b in table]
+    lo = [b["ci"][0] for b in table]
+    hi = [b["ci"][1] for b in table]
+    span = max(abs(v - 0.5) for v in x + lo + hi) + 0.01
+    lim = [0.5 - span, 0.5 + span]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=lim, y=lim, mode="lines", name="Perfectly calibrated", hoverinfo="skip",
+                             line=dict(color=TOKENS["border_strong"], width=1.2, dash="dot")))
+    fig.add_trace(go.Scatter(
+        x=x, y=y, mode="markers", name="Test calls, by tenth",
+        error_y=dict(type="data", symmetric=False, array=[h - v for h, v in zip(hi, y)],
+                     arrayminus=[v - l for v, l in zip(y, lo)], color=TOKENS["text_faint"],
+                     thickness=1.2, width=0),
+        marker=dict(size=10, color=TOKENS["accent"], line=dict(color=TOKENS["surface_base"], width=2)),
+        customdata=[[b["n"], b["ci"][0], b["ci"][1]] for b in table],
+        hovertemplate="Model said %{x:.1%}<br>Closed higher %{y:.1%} "
+                      "(95%: %{customdata[1]:.1%} – %{customdata[2]:.1%})<br>"
+                      "%{customdata[0]:,} calls<extra></extra>"))
+    styles.style_axes(fig)
+    fig.update_xaxes(range=lim, tickformat=".0%", title_text="Chance of a higher close the model gave")
+    fig.update_yaxes(range=lim, tickformat=".0%", title_text="Share that closed higher")
+    fig.update_layout(**styles.chart_layout(360, show_legend=True, hovermode="closest"))
+    return fig
+
+
+def _calibration(table: list[dict]) -> None:
+    gap = fc.calibration_error(table)
+    n = sum(b["n"] for b in table)
+    _md('<div class="qq-eyebrow" style="margin:28px 0 12px 0;">Calibration · does 55% mean 55%?</div>')
+    chart, text = st.columns([1.15, 1], gap="large")
+    with chart:
+        st.plotly_chart(_fig_reliability(table), width="stretch", config=styles.CHART_CONFIG)
+    with text:
+        _md(styles.kpi_grid([styles.kpi_card(
+            "AVERAGE CALIBRATION GAP", f"{gap * 100:.1f} pts",
+            styles.pill(f"{n:,} test calls"),
+            "Between the chance the model gave<br/>and how often it happened")], columns=1))
+        low, high = table[0], table[-1]
+        reading = (f"At its most confident tenth the model said {high['p_mean']:.1%} and the close finished "
+                   f"higher {high['up_rate']:.1%} of the time; at the other end it said {low['p_mean']:.1%} "
+                   f"and {low['up_rate']:.1%} happened.")
+        if fc.overconfident_at_extremes(table):
+            reading += " Its strongest calls are overconfident: read them as closer to even than stated."
+        _md(styles.note(
+            f"Each dot is a tenth of the test calls, grouped by the chance of a higher close the model "
+            f"gave, against how often the close really finished higher, with its 95% interval. Dots on "
+            f"the dotted diagonal would mean a stated chance can be taken at face value. {reading}"))
+
+
 def render_model_card(model: fc.Forecaster, now: datetime, stale_after_days: int) -> None:
     """How the model was tested: walk-forward scores from training time, and its age."""
     trained = pd.Timestamp(model.trained_until).to_pydatetime()
@@ -178,6 +232,8 @@ def render_model_card(model: fc.Forecaster, now: datetime, stale_after_days: int
     _md('<div class="qq-eyebrow" style="margin:28px 0 12px 0;">Walk-forward test windows</div>')
     _md(styles.table(["Test window", "Calls", "Hit rate", "Base rate", "Edge", "Top fifth",
                       "In 80% range"], _fold_rows(folds), numeric=(1, 2, 3, 4, 5, 6)))
+    if model.meta.get("reliability"):
+        _calibration(model.meta["reliability"])
 
     age_days = (now - trained).days
     if age_days > stale_after_days:

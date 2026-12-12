@@ -40,6 +40,7 @@ QUANTILES = (0.1, 0.5, 0.9)
 HYPERPARAMS = dict(max_iter=250, learning_rate=0.03, max_leaf_nodes=15,
                    min_samples_leaf=1500, l2_regularization=5.0, random_state=7)
 LEAN_SHARE = 0.2                     # only the most confident fifth of calls counts as a lean
+RELIABILITY_BINS = 10                # equal-count bins for the calibration chart
 ARTIFACT_FORMAT = 1
 
 
@@ -340,6 +341,41 @@ def lean_calibration(oos: pd.DataFrame, share: float = LEAN_SHARE) -> dict:
     return {"threshold": threshold, "share": share, "n": int(len(leans)),
             "hit_rate": hits / len(leans), "hit_ci": [round(lo, 4), round(hi, 4)],
             "majority_rate": float(max(all_up, 1 - all_up))}
+
+
+def reliability(oos: pd.DataFrame, bins: int = RELIABILITY_BINS) -> list[dict]:
+    """How often the close was higher, per bin of the out-of-sample chance of a higher close.
+
+    Bins hold equal numbers of calls, so each point rests on the same amount of
+    evidence. A calibrated model sits on the diagonal: the closes it gave 55%
+    finished higher about 55% of the time. Unchanged closes are left out, as in scoring.
+    """
+    oos = oos[oos["y"] != 0]
+    if oos.empty:
+        return []
+    groups = pd.qcut(oos["p_up"].rank(method="first"), q=min(bins, len(oos)), labels=False)
+    table = []
+    for _, g in oos.groupby(groups):
+        hits = int((g["y"] > 0).sum())
+        lo, hi = wilson(hits, len(g))
+        table.append({"p_mean": float(g["p_up"].mean()), "up_rate": hits / len(g), "n": int(len(g)),
+                      "ci": [round(lo, 4), round(hi, 4)]})
+    return table
+
+
+def overconfident_at_extremes(table: list[dict]) -> bool:
+    """True when both the lowest and the highest bin happened closer to 50% than predicted."""
+    if len(table) < 2:
+        return False
+    low, high = table[0], table[-1]
+    return (abs(high["up_rate"] - 0.5) < abs(high["p_mean"] - 0.5)
+            and abs(low["up_rate"] - 0.5) < abs(low["p_mean"] - 0.5))
+
+
+def calibration_error(table: list[dict]) -> float | None:
+    """Call-weighted mean gap between the predicted chance and the observed frequency."""
+    n = sum(b["n"] for b in table)
+    return sum(b["n"] * abs(b["p_mean"] - b["up_rate"]) for b in table) / n if n else None
 
 
 # ==============================================================================

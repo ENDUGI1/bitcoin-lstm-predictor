@@ -20,15 +20,21 @@ BLOCK_TIME = timedelta(minutes=10)
 CYCLE_DAYS = 1460                        # about four years, one halving to the next
 WEEKS_200 = 200
 FREQUENCIES = {"Weekly": pd.DateOffset(weeks=1), "Monthly": pd.DateOffset(months=1)}
+SMART_BOOST = 2.0                        # a valuation rule buys this many times the normal amount
+
+
+def _on_days(series: pd.Series) -> pd.Series:
+    """The series on a tz-naive, sorted, de-duplicated daily index."""
+    s = series.copy()
+    idx = pd.DatetimeIndex(s.index)
+    s.index = (idx.tz_convert(None) if idx.tz is not None else idx).normalize()
+    return s[~s.index.duplicated(keep="last")].sort_index()
 
 
 def daily_prices(prices: pd.Series) -> pd.Series:
     """Positive prices on a tz-naive, sorted, de-duplicated daily index."""
     s = prices.dropna()
-    s = s[s > 0]
-    idx = pd.DatetimeIndex(s.index)
-    s.index = (idx.tz_convert(None) if idx.tz is not None else idx).normalize()
-    return s[~s.index.duplicated(keep="last")].sort_index()
+    return _on_days(s[s > 0])
 
 
 # ==============================================================================
@@ -45,6 +51,7 @@ class DcaResult:
     worst_return: float                  # deepest point underwater along the way (≤ 0 if ever)
     worst_date: pd.Timestamp
     path: pd.DataFrame = None            # daily "invested" and "value"
+    boosted_buys: int = 0                # buys a valuation rule scaled above the normal amount
 
     @property
     def avg_cost(self) -> float:
@@ -70,11 +77,14 @@ def buy_dates(start, end, every: str) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(dates)
 
 
-def dca(prices: pd.Series, amount: float, start, end=None, every: str = "Weekly") -> DcaResult:
+def dca(prices: pd.Series, amount: float, start, end=None, every: str = "Weekly",
+        multiplier: pd.Series | None = None) -> DcaResult:
     """Buy ``amount`` dollars of BTC on each scheduled date, at that day's price.
 
     A scheduled day without a price buys on the next day that has one. No
-    fees or slippage, so real results would be slightly worse.
+    fees or slippage, so real results would be slightly worse. ``multiplier``
+    scales each buy by its value on the buy day (days it doesn't cover buy the
+    normal amount), for rules that buy more when BTC looks cheap.
     """
     s = daily_prices(prices)
     end = pd.Timestamp(end).normalize() if end is not None else s.index[-1]
@@ -83,8 +93,11 @@ def dca(prices: pd.Series, amount: float, start, end=None, every: str = "Weekly"
         raise ValueError("no prices in the chosen window")
     filled = s.index[s.index.searchsorted(buy_dates(s.index[0], end, every))
                      .clip(max=len(s) - 1)]
-    bought = pd.Series(amount / s.loc[filled].values, index=filled).groupby(level=0).sum()
-    spent = pd.Series(amount, index=filled).groupby(level=0).sum()
+    scale = (np.ones(len(filled)) if multiplier is None
+             else _on_days(multiplier).reindex(filled).fillna(1.0).to_numpy(dtype=float))
+    spend = amount * scale
+    bought = pd.Series(spend / s.loc[filled].values, index=filled).groupby(level=0).sum()
+    spent = pd.Series(spend, index=filled).groupby(level=0).sum()
     btc = bought.reindex(s.index, fill_value=0.0).cumsum()
     invested = spent.reindex(s.index, fill_value=0.0).cumsum()
     path = pd.DataFrame({"invested": invested, "value": btc * s})
@@ -94,7 +107,19 @@ def dca(prices: pd.Series, amount: float, start, end=None, every: str = "Weekly"
         buys=len(filled), invested=total, btc=float(btc.iloc[-1]), value=float(path["value"].iloc[-1]),
         lump_value=total / float(s.iloc[0]) * float(s.iloc[-1]),
         worst_return=float(underwater.min()), worst_date=underwater.idxmin(), path=path,
+        boosted_buys=int((scale > 1).sum()),
     )
+
+
+def boost_when(condition: pd.Series, boost: float = SMART_BOOST) -> pd.Series:
+    """A ``dca`` multiplier: ``boost`` times the normal buy on days the condition holds."""
+    return condition.astype(float) * (boost - 1.0) + 1.0
+
+
+def below_200_week(prices: pd.Series) -> pd.Series:
+    """Days the price closed under its 200-week average (False before the average exists)."""
+    s = daily_prices(prices)
+    return s < ma_200_week(s)
 
 
 # ==============================================================================

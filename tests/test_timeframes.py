@@ -17,10 +17,19 @@ def test_each_timeframe_has_its_own_record_and_model_file():
     assert all(os.path.exists(os.path.join(ROOT, tf.artifact)) for tf in tfs)
 
 
-def test_the_15_minute_record_keeps_its_original_key():
+def test_the_15_minute_lane_is_the_default():
     assert timeframes.DEFAULT.key == "15m"
-    assert timeframes.DEFAULT.version == "gbm-q-v1"
-    assert timeframes.DEFAULT.artifact == "models/forecaster_v1.joblib"
+
+
+def test_live_reads_the_registry_file_each_call(tmp_path):
+    path = tmp_path / "registry.json"
+    entry = lambda v: {k: {"version": f"gbm-q-v{v}-{k}", "artifact": f"m_{k}_v{v}.joblib"} for k in ("15m", "1h", "4h")}
+    timeframes.save_registry(entry(1), str(path))
+    before = timeframes.live(str(path))
+    timeframes.save_registry(entry(2), str(path))
+
+    assert timeframes.get("1h", before).version == "gbm-q-v1-1h"
+    assert timeframes.get("1h", timeframes.live(str(path))).version == "gbm-q-v2-1h"
 
 
 @pytest.mark.parametrize("key, candle, horizon", [

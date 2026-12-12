@@ -132,3 +132,37 @@ def test_trend_reading_ranks_today_against_its_own_history():
 
 def test_trend_reading_needs_200_weeks():
     assert inv.trend_reading(daily([100.0] * 500)) is None
+
+
+# ---------- smart DCA ----------
+
+def test_a_multiplier_scales_each_buy_on_its_own_day():
+    prices = daily([100.0] * 7 + [50.0] * 8)                              # buys on days 0, 7, 14
+    cheap = pd.Series(prices < 75, index=prices.index)
+
+    plain = inv.dca(prices, amount=100, start="2024-01-01")
+    smart = inv.dca(prices, amount=100, start="2024-01-01", multiplier=inv.boost_when(cheap))
+
+    assert plain.invested == pytest.approx(300) and smart.invested == pytest.approx(500)
+    assert smart.btc == pytest.approx(1 + 4 + 4) and smart.boosted_buys == 2 and plain.boosted_buys == 0
+    assert smart.avg_cost < plain.avg_cost
+
+
+def test_days_the_multiplier_does_not_cover_buy_the_normal_amount():
+    prices = daily([100.0] * 10)
+    partial = pd.Series([3.0], index=[pd.Timestamp("2024-01-08", tz="UTC")])  # only the second buy
+
+    r = inv.dca(prices, amount=10, start="2024-01-01", multiplier=partial)
+
+    assert r.invested == pytest.approx(10 + 30) and r.boosted_buys == 1
+
+
+def test_below_200_week_is_false_until_the_average_exists():
+    days = pd.date_range("2018-01-01", periods=1500, freq="D", tz="UTC")
+    prices = pd.Series(100.0, index=days)
+    prices.iloc[-1] = 50.0
+
+    below = inv.below_200_week(prices)
+
+    assert not below.iloc[:1000].any() and bool(below.iloc[-1])
+    assert list(inv.boost_when(below).iloc[[0, -1]]) == [1.0, inv.SMART_BOOST]

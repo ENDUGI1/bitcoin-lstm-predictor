@@ -3,6 +3,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta, timezone
+from typing import Sequence
 import base64
 import streamlit.components.v1 as components
 import plotly.graph_objects as go
@@ -27,6 +28,7 @@ import forecaster as fc
 import forecast_view
 import owner
 import owner_view
+import scoreboard
 import timeframes
 
 VIEWS = ["Forecast", "Investor", "Market pulse", "Liquidity", "Toolkit", "Macro"]
@@ -141,10 +143,21 @@ def load_track_record(model_version: str):
     return record or [], err
 
 
+def scoreboard_rows(tfs: Sequence[timeframes.Timeframe]) -> list[scoreboard.ScoreRow]:
+    """Testing and live scores for every timeframe (models and records are cached)."""
+    rows = []
+    for t in tfs:
+        model, _ = mi.safe(load_forecaster, t.artifact)
+        record, _ = load_track_record(t.version)
+        rows.append(scoreboard.score_row(t, model, record))
+    return rows
+
+
 # ==================== FORECAST ====================
 @st.cache_resource(show_spinner=False)
-def load_forecaster(timeframe: str) -> fc.Forecaster:
-    model = fc.Forecaster.load(timeframes.get(timeframe).artifact)
+def load_forecaster(artifact: str) -> fc.Forecaster:
+    """Cached per file, so a release (new file name) loads fresh instead of reusing the old model."""
+    model = fc.Forecaster.load(artifact)
     logger.info(f"Forecaster {model.version} loaded, trained until {model.trained_until}")
     return model
 
@@ -575,14 +588,14 @@ def _keep_timeframe_selected():
     st.session_state["qq_tf_last"] = st.session_state["qq_tf"]
 
 
-def selected_timeframe() -> timeframes.Timeframe:
+def selected_timeframe(tfs: Sequence[timeframes.Timeframe]) -> timeframes.Timeframe:
     """The timeframe picked in the Forecast view, kept while other views are open.
 
     Read at the top of the run, before the picker renders, because the market
     data and model above it depend on it.
     """
     return timeframes.get(st.session_state.get("qq_tf") or
-                          st.session_state.get("qq_tf_last", timeframes.DEFAULT.key))
+                          st.session_state.get("qq_tf_last", timeframes.DEFAULT.key), tfs)
 
 
 REFRESH_SECONDS = 60
@@ -666,8 +679,9 @@ def render_footer():
 # ==================== MAIN APP LAYOUT ====================
 def main():
     st.session_state[_FULL_RUN_AT] = time.monotonic()
-    tf = selected_timeframe()
-    model, model_err = mi.safe(load_forecaster, tf.key)
+    tfs = timeframes.live()          # read every run: a merged retrain needs no restart
+    tf = selected_timeframe(tfs)
+    model, model_err = mi.safe(load_forecaster, tf.artifact)
 
     # --- Sidebar ---
     with st.sidebar:
@@ -789,7 +803,7 @@ def main():
 
     if owner_view.is_requested():
         reading, _ = mi.safe(owner.reading_from_indicators, df_full, current_price)
-        owner_view.render(owner_secrets(), get_prediction_store(), timeframes.TIMEFRAMES, reading,
+        owner_view.render(owner_secrets(), get_prediction_store(), tfs, reading,
                           tf.key, datetime.now(timezone.utc), config.APP_URL)
         return
 
@@ -821,8 +835,7 @@ def main():
     st.session_state.setdefault("qq_tf", tf.key)
     st.session_state["qq_tf_last"] = tf.key
     st.segmented_control(
-        "Timeframe", [t.key for t in timeframes.TIMEFRAMES], key="qq_tf",
-        format_func=lambda key: timeframes.get(key).key.upper(),
+        "Timeframe", [t.key for t in tfs], key="qq_tf", format_func=str.upper,
         on_change=_keep_timeframe_selected, label_visibility="collapsed",
     )
 
@@ -986,6 +999,7 @@ def main():
     if model is not None:
         forecast_view.render_model_card(model, datetime.now(timezone.utc),
                                         config.FORECASTER_STALE_DAYS)
+    track_record_view.render_scoreboard(scoreboard_rows(tfs), tf.key)
 
     render_footer()
 

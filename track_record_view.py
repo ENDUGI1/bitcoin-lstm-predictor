@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import TYPE_CHECKING, Sequence
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -16,6 +17,9 @@ from plotly.subplots import make_subplots
 import styles
 import track_record as tr
 from styles import ICONS, PLOTLY_MONO, TOKENS
+
+if TYPE_CHECKING:                    # type hints only
+    from scoreboard import ScoreRow
 
 MIN_POINTS_FOR_CHART = 2
 BIAS_TOLERANCE = 0.25            # |bias| under this share of the MAE reads as balanced
@@ -240,6 +244,44 @@ def _cards(stats: tr.TrackStats, lean_threshold: float | None) -> list[str]:
     if len(cards) < 4:
         cards.append(_bias_card(stats))
     return cards
+
+
+def verdict_pill(verdict: tr.Verdict) -> str:
+    label, variant = _VERDICT_PILL[verdict]
+    return styles.pill(label, variant)
+
+
+def _pct_vs(rate: float, base: float) -> str:
+    return (f'{rate:.1%} <span style="color:var(--qq-text-faint);">vs {base:.1%}</span>')
+
+
+def _scoreboard_cells(row: "ScoreRow") -> list[str]:
+    tested, lean, live = row.tested, row.lean, row.live
+    return [
+        row.timeframe.name,
+        _pct_vs(tested["hit_rate"], tested["majority_rate"]) if tested else "—",
+        (f"{lean['hit_rate']:.1%} <span style=\"color:var(--qq-text-faint);\">"
+         f"({lean['hit_ci'][0]:.1%} – {lean['hit_ci'][1]:.1%})</span>") if lean else "—",
+        f"{row.calibration_gap * 100:.1f} pts" if row.calibration_gap is not None else "—",
+        f"{live.n:,}" if live else "0",
+        _pct_vs(live.hit_rate, live.majority_rate) if live else "—",
+        verdict_pill(live.verdict) if live else styles.pill("No closes yet"),
+    ]
+
+
+def render_scoreboard(rows: Sequence["ScoreRow"], selected: str) -> None:
+    """Every timeframe in one table: walk-forward testing next to the live record."""
+    _md(styles.section_header("Every timeframe, side by side", "TESTING · LIVE"))
+    _md(styles.table(
+        ["Timeframe", "Tested hit rate vs base", "High-conviction (95%)", "Calibration gap",
+         "Live closes", "Live hit rate vs base", "Live verdict"],
+        [_scoreboard_cells(r) for r in rows], numeric=(1, 2, 3, 4, 5),
+        row_classes=["qq-row-hl" if r.timeframe.key == selected else "" for r in rows]))
+    _md(styles.note(
+        "<em>Tested</em> is the walk-forward windows each model never trained on. <em>Live</em> counts "
+        "forecasts logged before their close and scored after it, since each model went live. With few "
+        "closes the uncertainty is wide, so the verdict stays <em>not proven</em> until the 95% interval "
+        "clears the base rate. The highlighted row is the timeframe shown above."))
 
 
 def render(record: list[tr.Prediction], error: str | None, table_rows: int,
