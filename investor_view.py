@@ -197,7 +197,9 @@ def _comparison(plain: inv.DcaResult, smart: inv.DcaResult, rule: str) -> None:
         "prices are falling, and nothing guarantees the next fall ends the same way."))
 
 
+@st.fragment
 def _section_dca(prices: pd.Series, mvrv: pd.Series, today: date) -> None:
+    """A fragment: changing the amount, schedule, start or rule reruns only the simulator."""
     _md(styles.section_header("Dollar-cost averaging", "BUY A FIXED AMOUNT ON A SCHEDULE"))
     c1, c2, c3 = st.columns([1, 1, 1.2], gap="medium")
     with c1:

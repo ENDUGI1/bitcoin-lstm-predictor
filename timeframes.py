@@ -24,7 +24,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Mapping, Sequence
 
 REGISTRY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "registry.json")
@@ -45,6 +45,10 @@ class Timeframe:
     @property
     def candle(self) -> timedelta:
         return timedelta(minutes=self.minutes)
+
+    def slot(self, now: datetime) -> int:
+        """Index of the candle forming at ``now`` (aware); it changes the moment a candle closes."""
+        return int(now.timestamp() // (self.minutes * 60))
 
     @property
     def horizon(self) -> str:

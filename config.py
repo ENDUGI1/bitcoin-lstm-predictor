@@ -49,9 +49,10 @@ TRADINGVIEW_HEIGHT = 500
 TRADINGVIEW_ALLOW_SYMBOL_CHANGE = False
 
 # ==================== CACHING ====================
-# Cache TTL (Time To Live) in seconds
-CACHE_TTL_DATA = 60  # 1 minute for live data
-CACHE_TTL_INDICATORS = 300  # 5 minutes for calculated indicators
+# Cache TTL (Time To Live) in seconds. Every click reruns the script, so these
+# decide how often a click waits on the network.
+CACHE_TTL_DATA = 30         # live candles; a candle close always refetches (Timeframe.slot)
+CACHE_TTL_CONTEXT = 90      # 1D/1W/1M context candles on the chart
 
 # ==================== TRACK RECORD ====================
 # Production stores forecasts in Supabase (``[supabase] url/key`` in Streamlit
@@ -112,6 +113,7 @@ ALERT_RSI_OVERSOLD = 30
 # ==================== APP METADATA ====================
 # Application Information
 APP_TITLE = "BTC Forecaster"
+PAGE_ICON = "bitcoin-btc-logo.png"   # browser tab icon (2000 px; app.py shrinks it once)
 APP_SUBTITLE = ("Probabilistic 15-minute, 1-hour and 4-hour forecasts with a public track record, "
                 "long-term tools for spot holders, and market regime, liquidity, macro and risk "
                 "context for Bitcoin, in one dashboard.")

@@ -2,6 +2,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Sequence
 import base64
@@ -44,9 +45,17 @@ logger = logging.getLogger(__name__)
 logger.info("BTC forecaster dashboard started")
 
 # ==================== KONFIGURASI PAGE ====================
+@st.cache_resource(show_spinner=False)
+def _page_icon():
+    """The 2000-px logo shrunk once; given the file, Streamlit resized it on every run."""
+    from PIL import Image
+    with Image.open(config.PAGE_ICON) as logo:
+        return logo.resize((64, 64), Image.LANCZOS)
+
+
 st.set_page_config(
     page_title=config.APP_TITLE,
-    page_icon="bitcoin-btc-logo.png", # Custom Bitcoin logo
+    page_icon=_page_icon(),
     layout="wide",
     initial_sidebar_state="collapsed"
 )
@@ -170,14 +179,27 @@ def load_forecaster(artifact: str) -> fc.Forecaster:
     return model
 
 
-def compute_forecast(model: fc.Forecaster, df_raw: pd.DataFrame):
+@st.cache_data(show_spinner=False, max_entries=16)
+def _forecast_after(version: str, last_closed: pd.Timestamp,
+                    _model: fc.Forecaster, _candles: pd.DataFrame, _as_of: datetime) -> fc.Forecast:
+    """The forecast that follows one finished candle, computed once.
+
+    It reads finished candles only, so it cannot change until the next candle
+    closes; the model version and that candle are the whole cache key.
+    """
+    return _model.predict(_candles, _as_of)
+
+
+def compute_forecast(model: fc.Forecaster, live: "LiveCandles"):
     """(forecast for the forming candle's close, None) or (None, why it is unavailable)."""
-    if st.session_state.get('data_source_used') != 'binance':
+    if live.source != "binance":
         return None, ("The model reads Binance order flow (taker volume and trade counts), and "
                       "Binance is unreachable right now, so prices are coming from Yahoo Finance. "
                       "Use Force refresh data in the sidebar to try Binance again.")
-    as_of = st.session_state.get('data_as_of') or datetime.now(timezone.utc)
-    forecast, err = mi.safe(model.predict, df_raw, as_of)
+    done = fc.finished_candles(live.raw, live.as_of, model.candle)
+    if done.empty:
+        return None, "The forecast couldn't be computed: no finished candle yet."
+    forecast, err = mi.safe(_forecast_after, model.version, done.index[-1], model, live.raw, live.as_of)
     if err:
         return None, f"The forecast couldn't be computed: {err}."
     return forecast, None
@@ -211,15 +233,15 @@ def record_forecast(forecast: fc.Forecast, version: str) -> str:
 
 
 # ==================== FUNGSI AMBIL DATA LIVE ====================
-def get_binance_btc_data(interval: str):
+def get_binance_btc_data(interval: str) -> tuple[pd.DataFrame, datetime] | None:
     """
     Fetch real-time BTCUSDT candles of one interval from Binance Public API.
-    Returns OHLCV plus Trades and TakerBuyBase (the forecaster's order-flow
-    inputs). The last row is the candle still forming. Retries on failure.
+    Returns (candles, request time) or None. The candles are OHLCV plus Trades
+    and TakerBuyBase (the forecaster's order-flow inputs); the last row is the
+    candle still forming. Retries on failure.
     """
     import requests
-    import time
-    
+
     max_retries = 3
     retry_delay = 1 # seconds
     
@@ -268,10 +290,9 @@ def get_binance_btc_data(interval: str):
             
             # OHLCV like yfinance, plus the order flow the forecaster reads
             df = df[['Open', 'High', 'Low', 'Close', 'Volume', 'Trades', 'TakerBuyBase']]
-            st.session_state['data_as_of'] = requested_at
-            
+
             logger.info(f" Binance data fetched successfully: {len(df)} candles")
-            return df
+            return df, requested_at
             
         except requests.exceptions.Timeout:
             logger.warning(f"Binance API timeout (attempt {attempt + 1}/{max_retries})")
@@ -303,61 +324,69 @@ def _yahoo_candles(interval: str) -> pd.DataFrame:
     return df
 
 
-def get_live_bitcoin_data(interval: str):
-    """
-    Fetch live Bitcoin data with fallback mechanism.
-    Primary: Binance API (real-time)
-    Fallback: Yahoo Finance (delayed ~15 min)
-    """
-    import time
-    
-    # Try Binance first if configured
-    data_source = getattr(config, 'DATA_SOURCE', 'yfinance')
-    
-    if data_source == "binance":
-        df = get_binance_btc_data(interval)
-        if df is not None and not df.empty:
-            logger.info(" Using Binance data (real-time)")
-            # Track data source for UI indicator
-            st.session_state['data_source_used'] = 'binance'
-            return df
-        else:
-            logger.warning(" Binance failed, falling back to yfinance...")
-    
-    # Track that we're using yfinance
-    st.session_state['data_source_used'] = 'yfinance'
-    
-    # Fallback to yfinance
+class MarketDataUnavailable(RuntimeError):
+    """Neither Binance nor Yahoo Finance returned candles."""
+
+
+@dataclass(frozen=True)
+class LiveCandles:
+    """One fetch of a timeframe's candles, shared by every run that reads them."""
+    raw: pd.DataFrame          # OHLCV (+ order flow from Binance); the last row is still forming
+    full: pd.DataFrame         # raw plus RSI and MACD, warm-up rows dropped
+    source: str                # "binance" or "yfinance"
+    as_of: datetime            # request time: every candle closed by then is final
+
+
+def fetch_live_candles(interval: str) -> tuple[pd.DataFrame, str, datetime]:
+    """(candles, source, request time): Binance first, Yahoo Finance (delayed ~15 min) as fallback."""
+    if config.DATA_SOURCE == "binance":
+        fetched = get_binance_btc_data(interval)
+        if fetched is not None and not fetched[0].empty:
+            return fetched[0], "binance", fetched[1]
+        logger.warning(" Binance failed, falling back to yfinance...")
+
     logger.info(f"Fetching Bitcoin data from yfinance: {config.TICKER_SYMBOL}, interval {interval}")
-    
-    for i in range(config.MAX_RETRIES):
+    last_error = "empty data"
+    for attempt in range(config.MAX_RETRIES):
         try:
+            requested_at = datetime.now(timezone.utc)
             df = _yahoo_candles(interval)
             if not df.empty:
                 logger.info(f" yfinance data fetched successfully: {len(df)} candles")
-                return df
-                
-            # If empty, wait and retry
-            logger.warning(f"Attempt {i+1}/{config.MAX_RETRIES}: Empty data received, retrying...")
-            time.sleep(config.RETRY_DELAY_SECONDS)
-            
+                return df, "yfinance", requested_at
+            logger.warning(f"Attempt {attempt + 1}/{config.MAX_RETRIES}: empty data from yfinance")
         except Exception as e:
-            logger.error(f"Attempt {i+1}/{config.MAX_RETRIES} failed: {str(e)}")
-            if i == config.MAX_RETRIES - 1: # Last attempt
-                st.error(f" Failed to fetch data after {config.MAX_RETRIES} attempts: {str(e)}")
-                st.stop()
-            time.sleep(1)
-            
-    st.error(" Failed to fetch data from Yahoo Finance (Empty Data)")
-    st.stop()
+            last_error = str(e)
+            logger.error(f"Attempt {attempt + 1}/{config.MAX_RETRIES} failed: {last_error}")
+        if attempt < config.MAX_RETRIES - 1:
+            time.sleep(config.RETRY_DELAY_SECONDS)
+    raise MarketDataUnavailable(f"Binance and Yahoo Finance both failed ({last_error})")
+
+
+@st.cache_data(ttl=config.CACHE_TTL_DATA, show_spinner=False, max_entries=12)
+def load_live_candles(interval: str, slot: int) -> LiveCandles:
+    """Candles and indicators for one timeframe, reused for a few seconds across runs.
+
+    Every click reruns the script, and fetching 1000 candles each time made the
+    page lag. ``slot`` (``Timeframe.slot``) is part of the key, so the first
+    run after a close still fetches at once and the new forecast is never late.
+    """
+    raw, source, as_of = fetch_live_candles(interval)
+    return LiveCandles(raw, calculate_technical_indicators(raw), source, as_of)
+
+
+@st.cache_data(ttl=config.CACHE_TTL_CONTEXT, show_spinner=False, max_entries=6)
+def load_context_candles(interval: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(raw, with indicators) for a longer context candle size on the chart."""
+    raw = mi.fetch_klines(interval, config.CONTEXT_CANDLE_LIMIT)
+    return raw, calculate_technical_indicators(raw)
+
 
 # ==================== FEATURE ENGINEERING ====================
-@st.cache_data(ttl=config.CACHE_TTL_INDICATORS, show_spinner=False,
-               hash_funcs={pd.DataFrame: lambda df: df.to_json()})
 def calculate_technical_indicators(df):
     """
     RSI(14) and MACD(12, 26, 9) for the chart, the metric cards and the alerts.
-    Cached for 5 minutes to improve performance.
+    Not cached itself: the loaders that call it are.
     """
     logger.info(f"Calculating technical indicators for {len(df)} candles")
     
@@ -647,6 +676,48 @@ def _candles_label(tf: timeframes.Timeframe):
     return lambda choice: f"{tf.key.upper()} · FORECAST" if choice == FORECAST_CANDLES else choice.upper()
 
 
+@st.fragment
+def render_market_activity(tf: timeframes.Timeframe, live: LiveCandles):
+    """Candle picker, overlays and the price chart.
+
+    A fragment: changing the candles or overlays reruns only this section, not
+    the forecast, track record and scoreboard below it.
+    """
+    # The candle picker is read before it renders, because the header above it names the span.
+    interval = chart_interval(tf, st.session_state.get("chart_candles"))
+    if interval == tf.key:
+        (chart_raw, chart_full), chart_err = (live.raw, live.full), None
+    else:
+        candles, chart_err = mi.safe(load_context_candles, interval)
+        chart_raw, chart_full = candles or (None, None)
+    span = f" · {_span_label(chart_raw.index[-100:])}" if chart_raw is not None else ""
+    st.markdown(styles.section_header("Market activity", f"PAST 100 CANDLES{span}"),
+                unsafe_allow_html=True)
+    st.session_state.setdefault("chart_candles", FORECAST_CANDLES)
+    st.segmented_control(
+        "Candles", [FORECAST_CANDLES, *config.CONTEXT_CANDLES], key="chart_candles",
+        format_func=_candles_label(tf), on_change=_keep_candles_selected, label_visibility="collapsed",
+    )
+    overlays = st.pills(
+        "Overlays", CHART_OVERLAYS, selection_mode="multi",
+        default=["EMA 21", "EMA 55"], key="chart_overlays", label_visibility="collapsed",
+    ) or []
+    if chart_raw is None:
+        st.markdown(styles.empty_state(f"{interval.upper()} candles unavailable",
+                                       f"Binance — {chart_err}. Retried on the next refresh."),
+                    unsafe_allow_html=True)
+    else:
+        st.plotly_chart(create_main_chart(chart_raw, chart_full, overlays, interval), width="stretch",
+                        config={"displayModeBar": False})
+    if interval != tf.key:
+        st.markdown(styles.note(
+            f"{interval.upper()} candles are here for the longer view and carry no forecast. The "
+            f"forecast below stays on {tf.name} candles: models for days, weeks and months were tested "
+            f"on price histories back to 2011 and with sentiment, on-chain and funding data added, "
+            f"and none called the direction better than expecting the more common side. The Investor view shows how often each period has closed higher."),
+            unsafe_allow_html=True)
+
+
 def _copyright_years() -> str:
     """'2025' during the first year, '2025–2026' afterwards, so it never goes stale."""
     now = datetime.now(timezone.utc).year
@@ -780,20 +851,14 @@ def main():
     if refresh:
         _live_refresh()
 
-    # ===== DATA LOAD ===== (moved above the header so we have authoritative timestamps)
-    # Split into two spinners so the user can SEE which phase is slow
-    # (network vs. indicator computation). Helps diagnose hangs.
-    _t0 = datetime.now()
+    # ===== DATA LOAD ===== (above the header, which shows the latest candle and source)
     with st.spinner("Fetching market data from Binance…"):
-        df_raw = get_live_bitcoin_data(tf.key)
-    _t1 = datetime.now()
-    with st.spinner("Computing technical indicators…"):
-        df_full = calculate_technical_indicators(df_raw)
-    _t2 = datetime.now()
-    logger.info(
-        f"Render phase timing — fetch: {(_t1 - _t0).total_seconds():.2f}s, "
-        f"indicators: {(_t2 - _t1).total_seconds():.2f}s"
-    )
+        try:
+            live = load_live_candles(tf.key, tf.slot(datetime.now(timezone.utc)))
+        except MarketDataUnavailable as e:
+            st.error(f"Market data is unavailable right now: {e}. Use Force refresh data to retry.")
+            st.stop()
+    df_raw, df_full = live.raw, live.full
 
     # ===== HEADER ===== (Quiet Quant: hero strip + page header)
     current_price = df_raw['Close'].iloc[-1]
@@ -803,11 +868,10 @@ def main():
 
     last_candle_time = df_raw.index[-1]
     next_candle_time = last_candle_time + tf.candle
-    data_source_used = st.session_state.get('data_source_used', 'unknown')
 
     # 1. HERO STRIP — small logo + status row
     logo_b64 = get_bitcoin_logo_base64()
-    source_label = "BINANCE · BTCUSDT" if data_source_used == "binance" else "YFINANCE · BTC-USD"
+    source_label = "BINANCE · BTCUSDT" if live.source == "binance" else "YFINANCE · BTC-USD"
     status_html = (
         styles.live_dot("LIVE")
         + '<span class="qq-divider"></span>'
@@ -949,37 +1013,7 @@ def main():
     # (Timestamps and data source live in the hero strip + page header already.)
 
     # ===== MARKET ACTIVITY =====
-    # The candle picker is read before it renders, because the header above it names the span.
-    interval = chart_interval(tf, st.session_state.get("chart_candles"))
-    chart_raw, chart_err = ((df_raw, None) if interval == tf.key
-                            else mi.safe(mi.fetch_klines, interval, config.CONTEXT_CANDLE_LIMIT))
-    span = f" · {_span_label(chart_raw.index[-100:])}" if chart_raw is not None else ""
-    st.markdown(styles.section_header("Market activity", f"PAST 100 CANDLES{span}"),
-                unsafe_allow_html=True)
-    st.session_state.setdefault("chart_candles", FORECAST_CANDLES)
-    st.segmented_control(
-        "Candles", [FORECAST_CANDLES, *config.CONTEXT_CANDLES], key="chart_candles",
-        format_func=_candles_label(tf), on_change=_keep_candles_selected, label_visibility="collapsed",
-    )
-    overlays = st.pills(
-        "Overlays", CHART_OVERLAYS, selection_mode="multi",
-        default=["EMA 21", "EMA 55"], key="chart_overlays", label_visibility="collapsed",
-    ) or []
-    if chart_raw is None:
-        st.markdown(styles.empty_state(f"{interval.upper()} candles unavailable",
-                                       f"Binance — {chart_err}. Retried on the next refresh."),
-                    unsafe_allow_html=True)
-    else:
-        chart_full = df_full if interval == tf.key else calculate_technical_indicators(chart_raw)
-        st.plotly_chart(create_main_chart(chart_raw, chart_full, overlays, interval), width="stretch",
-                        config={"displayModeBar": False})
-    if interval != tf.key:
-        st.markdown(styles.note(
-            f"{interval.upper()} candles are here for the longer view and carry no forecast. The "
-            f"forecast below stays on {tf.name} candles: models for days, weeks and months were tested "
-            f"on price histories back to 2011 and with sentiment, on-chain and funding data added, "
-            f"and none called the direction better than expecting the more common side. The Investor view shows how often each period has closed higher."),
-            unsafe_allow_html=True)
+    render_market_activity(tf, live)
 
     # TradingView Interactive Chart — LAZY MOUNT.
     # st.expander still executes its body when collapsed, so previously the iframe was
@@ -1033,7 +1067,7 @@ def main():
     if model is None:
         forecast_view.render_unavailable(f"The model file couldn't be loaded: {model_err}.")
     else:
-        forecast, forecast_err = compute_forecast(model, df_raw)
+        forecast, forecast_err = compute_forecast(model, live)
         if forecast is None:
             forecast_view.render_unavailable(forecast_err)
         else:

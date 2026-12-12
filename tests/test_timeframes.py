@@ -1,6 +1,6 @@
 """The timeframe registry: every lane has its own key, model file and record."""
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -45,3 +45,17 @@ def test_candle_and_horizon_labels(key, candle, horizon):
 def test_unknown_timeframe_is_rejected():
     with pytest.raises(ValueError, match="unknown timeframe"):
         timeframes.get("1w")
+
+
+def test_the_slot_changes_exactly_when_a_candle_closes():
+    hour = timeframes.get("1h")
+    t = lambda hh, mm, ss=0: datetime(2026, 12, 12, hh, mm, ss, tzinfo=timezone.utc)
+    assert hour.slot(t(13, 0)) == hour.slot(t(13, 59, 59))
+    assert hour.slot(t(14, 0)) == hour.slot(t(13, 59, 59)) + 1
+
+
+def test_slots_follow_utc_candle_opens_for_every_timeframe():
+    for tf in timeframes.TIMEFRAMES:
+        open_time = datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc)      # a 4h, 1h and 15m open
+        assert tf.slot(open_time) != tf.slot(open_time - timedelta(seconds=1))
+        assert tf.slot(open_time) == tf.slot(open_time + tf.candle - timedelta(seconds=1))
