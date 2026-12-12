@@ -660,7 +660,7 @@ def render_footer():
                                 color:var(--qq-text-secondary); line-height:1.7;">
                         Streamlit · scikit-learn · Plotly · Supabase<br/>
                         Binance · OKX · Hyperliquid<br/>
-                        CoinMetrics · alternative.me · FRED · blockchain.info
+                        CoinMetrics · alternative.me · NY Fed · blockchain.info
                     </div>
                 </div>
             </div>

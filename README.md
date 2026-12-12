@@ -17,11 +17,7 @@ with live data.
 &nbsp;·&nbsp;
 **[Model cards](./models/)** (live versions in [`registry.json`](./models/registry.json))
 
-<!--
-  Drop a hero screenshot of the dashboard at `docs/hero.png` to render it here.
-  Recommended size: 1600×900, dark background, taken from Edge or Firefox.
--->
-<!-- ![Dashboard](./docs/hero.png) -->
+[![The Forecast view: live BTC price, RSI and MACD on 15-minute candles](./docs/hero.png)](https://btc-predict-lstm-057.streamlit.app/)
 
 ---
 
@@ -291,7 +287,7 @@ two typefaces, strict 4/8 pt grid, WCAG AA contrast, full
 | Charts | Plotly 5.18 (custom Quiet Quant theme) |
 | Market data | Binance public REST API · Yahoo Finance (`yfinance`) fallback |
 | Context data | OKX · Hyperliquid · Bybit · CoinMetrics community API · alternative.me · blockchain.info — all public, no API keys |
-| Macro data | FRED · federalreserve.gov · CME Fed funds futures (via Yahoo Finance) · ForexFactory weekly calendar · RSS from the Fed, Cointelegraph, Decrypt, The Block, Bitcoin Magazine — all public, no API keys |
+| Macro data | New York Fed Markets API (FRED as the fallback) · federalreserve.gov · CME Fed funds futures (via Yahoo Finance) · ForexFactory weekly calendar · RSS from the Fed, Cointelegraph, Decrypt, The Block, Bitcoin Magazine — all public, no API keys |
 | Persistence | Supabase Postgres via its REST API, behind row-level security. Local JSON file when not configured |
 | Scheduling | GitHub Actions cron, every 15 minutes |
 | Testing | pytest · GitHub Actions |
@@ -392,6 +388,7 @@ workarounds:
 ├── styles.py                         # Quiet Quant: tokens, CSS, Plotly theme, components, SVG icons
 ├── config.py                         # Model + app parameters
 ├── models/                           # One forecaster (.joblib) + model card (.json) per timeframe; registry.json
+├── docs/hero.png                     # README screenshot
 ├── scripts/train_forecaster.py       # Reproducible training and walk-forward evaluation
 ├── scripts/run_forecast_job.py       # Runs the scheduled job (GitHub Actions entry point)
 ├── supabase/migrations/              # Track record schema + row-level security policies

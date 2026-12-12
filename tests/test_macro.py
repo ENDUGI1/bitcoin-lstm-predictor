@@ -52,6 +52,51 @@ def test_next_meeting():
     assert mc.next_meeting(meetings, datetime(2028, 1, 1, tzinfo=UTC)) is None
 
 
+# ---------- policy rate: NY Fed, FRED fallback ----------
+
+def _nyfed(*rows):
+    return {"refRates": [{"effectiveDate": d, "type": "EFFR", "percentRate": effr,
+                          "targetRateFrom": lo, "targetRateTo": hi} for d, effr, lo, hi in rows]}
+
+
+def test_nyfed_rates_read_the_newest_record_and_keep_the_history_in_order():
+    payload = _nyfed(("2026-12-10", 4.14, 4.00, 4.25),            # the API lists newest first
+                     ("2026-10-30", 4.35, 4.25, 4.50),
+                     ("2026-10-29", 4.36, 4.25, 4.50))
+
+    rate = mc.parse_nyfed_rates(payload)
+
+    assert (rate.lower, rate.upper, rate.effr, rate.source) == (4.00, 4.25, 4.14, "NY Fed")
+    assert rate.as_of.date().isoformat() == "2026-12-10"
+    assert list(rate.upper_history) == [4.50, 4.50, 4.25]
+    assert str(rate.upper_history.index.tz) == "UTC"
+
+
+def test_nyfed_payload_without_records_is_rejected():
+    with pytest.raises(ValueError, match="no EFFR records"):
+        mc.parse_nyfed_rates({"refRates": []})
+
+
+def test_policy_rate_falls_back_to_fred_when_the_nyfed_fails(monkeypatch):
+    fred = mc.PolicyRate(4.0, 4.25, 4.1, datetime(2026, 12, 10, tzinfo=UTC), pd.Series(dtype=float), "FRED")
+
+    def unreachable(now):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(mc, "fetch_policy_rate_nyfed", unreachable)
+    monkeypatch.setattr(mc, "fetch_policy_rate_fred", lambda: fred)
+
+    assert mc.fetch_policy_rate(datetime(2026, 12, 12, tzinfo=UTC)) is fred
+
+
+def test_nyfed_business_days_still_size_a_decision():
+    # No weekend rows: the first record after the statement already carries the new range.
+    rate = mc.parse_nyfed_rates(_nyfed(("2026-10-28", 4.36, 4.25, 4.50), ("2026-10-30", 4.11, 4.00, 4.25)))
+    meeting = mc.FomcMeeting(decision_time=datetime(2026, 10, 28, 18, tzinfo=UTC), has_projections=False)
+
+    assert mc.decision_bp(rate.upper_history, meeting) == -25
+
+
 # ---------- FRED ----------
 
 def test_fred_csv_drops_missing_values():

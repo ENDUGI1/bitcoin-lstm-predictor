@@ -2,7 +2,8 @@
 
 Data and maths only, no Streamlit. Every source is public and needs no key:
 
-* Fed funds target range and EFFR: FRED graph CSVs (St. Louis Fed)
+* Fed funds target range and EFFR: the New York Fed's Markets API, with FRED
+  graph CSVs (St. Louis Fed) as the fallback
 * FOMC meeting schedule, 2021 onwards: federalreserve.gov
 * Market-implied odds for the next decision: 30-day Fed funds futures (CME,
   via Yahoo Finance), read with the CME FedWatch method
@@ -32,11 +33,14 @@ import requests
 logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT = 10
+FRED_TIMEOUT = 30                   # FRED's CSV endpoint routinely takes ~10 s per series
 FEED_TIMEOUT = 5                    # one slow outlet must not hold up the rest
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; btc-dashboard/1.0)"}
 MAX_FEED_BYTES = 2_000_000
 
+NYFED_EFFR_URL = "https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json"
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+RATE_HISTORY_START = "2021-01-01"   # far enough back to size every decision in the FOMC history
 FOMC_CALENDAR_URL = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 FED_PRESS_FEED = ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_monetary.xml")
@@ -179,7 +183,7 @@ def parse_fred_csv(text: str) -> pd.Series:
 
 
 def fetch_fred_series(series_id: str) -> pd.Series:
-    s = parse_fred_csv(_get(FRED_CSV_URL, params={"id": series_id}).text)
+    s = parse_fred_csv(_get(FRED_CSV_URL, params={"id": series_id}, timeout=FRED_TIMEOUT).text)
     if s.empty:
         raise ValueError(f"FRED {series_id}: empty series")
     return s
@@ -190,23 +194,56 @@ class PolicyRate:
     lower: float
     upper: float
     effr: float
-    as_of: datetime                  # last date FRED has published
-    upper_history: pd.Series         # daily target upper bound, for decision sizes
+    as_of: datetime                  # last date the source has published
+    upper_history: pd.Series         # target upper bound by date, for decision sizes
+    source: str                      # "NY Fed" or "FRED", shown next to the numbers
 
 
-def fetch_policy_rate() -> PolicyRate:
+_NYFED_COLUMNS = {"effectiveDate", "percentRate", "targetRateFrom", "targetRateTo"}
+
+
+def parse_nyfed_rates(payload: Mapping) -> PolicyRate:
+    """The NY Fed's daily EFFR records, each of which carries the target range that day."""
+    df = pd.DataFrame(payload.get("refRates") or [])
+    if df.empty or not _NYFED_COLUMNS <= set(df.columns):
+        raise ValueError("NY Fed: no EFFR records")
+    df.index = pd.to_datetime(df["effectiveDate"], utc=True)
+    df = df[~df.index.duplicated(keep="last")].sort_index()     # the API lists newest first
+    last = df.iloc[-1]
+    return PolicyRate(lower=float(last["targetRateFrom"]), upper=float(last["targetRateTo"]),
+                      effr=float(last["percentRate"]), as_of=df.index[-1].to_pydatetime(),
+                      upper_history=pd.to_numeric(df["targetRateTo"], errors="coerce").dropna(),
+                      source="NY Fed")
+
+
+def fetch_policy_rate_nyfed(now: datetime) -> PolicyRate:
+    """One request for the range, EFFR and their history: about 2 s, against ~10 s per FRED series."""
+    params = {"startDate": RATE_HISTORY_START, "endDate": now.date().isoformat()}
+    return parse_nyfed_rates(_get(NYFED_EFFR_URL, params=params).json())
+
+
+def fetch_policy_rate_fred() -> PolicyRate:
     with ThreadPoolExecutor(max_workers=3) as ex:
         lower, upper, effr = ex.map(fetch_fred_series, ("DFEDTARL", "DFEDTARU", "EFFR"))
     return PolicyRate(lower=float(lower.iloc[-1]), upper=float(upper.iloc[-1]),
                       effr=float(effr.iloc[-1]), as_of=upper.index[-1].to_pydatetime(),
-                      upper_history=upper)
+                      upper_history=upper, source="FRED")
+
+
+def fetch_policy_rate(now: datetime | None = None) -> PolicyRate:
+    """From the NY Fed, or from FRED when the NY Fed is unreachable."""
+    try:
+        return fetch_policy_rate_nyfed(now or datetime.now(timezone.utc))
+    except Exception as e:
+        logger.info(f"NY Fed rates failed ({e}); trying FRED")
+        return fetch_policy_rate_fred()
 
 
 def decision_bp(upper_history: pd.Series, meeting: FomcMeeting) -> int | None:
     """Size of a decision in bp, from the target's upper bound either side of it.
 
-    The new range takes effect the day after the statement, so FRED shows it
-    one day later. None while that day isn't published yet.
+    The new range takes effect the day after the statement, so the rate data
+    shows it one day later. None while that day isn't published yet.
     """
     day = pd.Timestamp(meeting.decision_time.astimezone(timezone.utc).date(), tz="UTC")
     before = upper_history.loc[:day]

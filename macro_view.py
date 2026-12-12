@@ -128,11 +128,11 @@ def load_reactions() -> tuple[list[mc.Reaction], float]:
 
 def _rate_card(rate: mc.PolicyRate | None, err: str | None, last_decision: mc.FomcMeeting | None) -> str:
     if rate is None:
-        return styles.unavailable_card("TARGET RANGE", f"FRED {err}")
-    foot = f"As of {rate.as_of:%d %b %Y} · FRED"
+        return styles.unavailable_card("TARGET RANGE", f"Rate data {err}")
+    foot = f"As of {rate.as_of:%d %b %Y} · {rate.source}"
     if last_decision and last_decision.decision_time.date() >= rate.as_of.date():
-        foot += (f"<br/>The {last_decision.decision_time:%d %b} decision isn't in FRED yet. "
-                 f"It posts within a day or two.")
+        foot += (f"<br/>The {last_decision.decision_time:%d %b} decision isn't in the {rate.source} "
+                 f"data yet. It posts within a day or two.")
     return styles.kpi_card("FED FUNDS TARGET RANGE", f"{rate.lower:.2f}–{rate.upper:.2f}%",
                            styles.pill(f"EFFR {rate.effr:.2f}%"), foot, primary=True)
 
@@ -199,7 +199,7 @@ def _fig_path(implied: pd.Series, rate: mc.PolicyRate | None, meetings: list[mc.
 
 
 def _section_fed(rate, rate_err, meetings, fomc_err, implied, fut_err, now):
-    _md(styles.section_header("Fed policy", "FRED · FEDERALRESERVE.GOV · CME FUTURES"))
+    _md(styles.section_header("Fed policy", "NY FED · FEDERALRESERVE.GOV · CME FUTURES"))
     upcoming = mc.next_meeting(meetings, now) if meetings else None
     last_decision = next((m for m in reversed(meetings or []) if m.decision_time <= now), None)
 
@@ -289,7 +289,7 @@ def _section_headlines(pack, err, now):
 # ==============================================================================
 
 def _decision_text(bp: int | None) -> str:
-    return "Decision pending in FRED" if bp is None else mc.outcome_label(bp)
+    return "Decision pending in the rate data" if bp is None else mc.outcome_label(bp)
 
 
 def _fig_reactions(reactions: list[mc.Reaction], typical: float) -> go.Figure:
