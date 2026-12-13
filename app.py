@@ -21,6 +21,7 @@ from styles import TOKENS, PLOTLY_THEME, PLOTLY_AXIS, ICONS
 # Market intelligence views (sentiment, on-chain, derivatives, liquidity, toolkit)
 import market_intel as mi
 import intel_views
+import cache_guard
 import track_record as tr
 import track_record_view
 import macro_view
@@ -177,6 +178,20 @@ def load_forecaster(artifact: str) -> fc.Forecaster:
     model = fc.Forecaster.load(artifact)
     logger.info(f"Forecaster {model.version} loaded, trained until {model.trained_until}")
     return model
+
+
+def restart_if_cache_outlived_modules(*cached: object) -> None:
+    """Clear Streamlit's caches and rerun once cached resources predate a code change.
+
+    Without this, a push left the forecast and the track record failing until a
+    manual reboot (see cache_guard). Pass objects of top-level classes only, such
+    as the store and the models, or a run that can never pass the check would loop.
+    """
+    if any(obj is not None and cache_guard.outlived_its_module(obj) for obj in cached):
+        logger.warning("Local modules were re-imported after a code change; clearing Streamlit's caches")
+        st.cache_resource.clear()
+        st.cache_data.clear()
+        st.rerun()
 
 
 @st.cache_data(show_spinner=False, max_entries=16)
@@ -364,6 +379,16 @@ def fetch_live_candles(interval: str) -> tuple[pd.DataFrame, str, datetime]:
 
 
 @st.cache_data(ttl=config.CACHE_TTL_DATA, show_spinner=False, max_entries=12)
+def _live_candle_values(interval: str, slot: int) -> tuple[pd.DataFrame, pd.DataFrame, str, datetime]:
+    """LiveCandles' fields, cached as plain values.
+
+    Streamlit runs this script as a fresh ``__main__`` module on every run, so
+    pickle cannot rely on a class defined here while two sessions run at once.
+    """
+    raw, source, as_of = fetch_live_candles(interval)
+    return raw, calculate_technical_indicators(raw), source, as_of
+
+
 def load_live_candles(interval: str, slot: int) -> LiveCandles:
     """Candles and indicators for one timeframe, reused for a few seconds across runs.
 
@@ -371,8 +396,7 @@ def load_live_candles(interval: str, slot: int) -> LiveCandles:
     page lag. ``slot`` (``Timeframe.slot``) is part of the key, so the first
     run after a close still fetches at once and the new forecast is never late.
     """
-    raw, source, as_of = fetch_live_candles(interval)
-    return LiveCandles(raw, calculate_technical_indicators(raw), source, as_of)
+    return LiveCandles(*_live_candle_values(interval, slot))
 
 
 @st.cache_data(ttl=config.CACHE_TTL_CONTEXT, show_spinner=False, max_entries=6)
@@ -750,9 +774,6 @@ def render_footer():
                                 font-weight:600; color:var(--qq-text-primary);">
                         {config.AUTHOR_NAME}
                     </div>
-                    <div style="font-family:var(--qq-font-mono); font-size:12px; margin-top:4px;">
-                        <a href="{config.REPO_URL}" target="_blank" rel="noopener">Source on GitHub ↗</a>
-                    </div>
                 </div>
                 <div>
                     <div class="qq-eyebrow" style="margin-bottom:10px;">Stack</div>
@@ -782,6 +803,7 @@ def main():
     tfs = timeframes.live()          # read every run: a merged retrain needs no restart
     tf = selected_timeframe(tfs)
     model, model_err = mi.safe(load_forecaster, tf.artifact)
+    restart_if_cache_outlived_modules(get_prediction_store(), model)
 
     # --- Sidebar ---
     with st.sidebar:
@@ -841,9 +863,6 @@ def main():
                 <div style="font-family:var(--qq-font-sans); font-size:13.5px;
                             font-weight:600; color:var(--qq-text-primary);">
                     {config.AUTHOR_NAME}
-                </div>
-                <div style="font-family:var(--qq-font-mono); font-size:11.5px; margin-top:2px;">
-                    <a href="{config.REPO_URL}" target="_blank" rel="noopener">Source on GitHub ↗</a>
                 </div>
             </div>
         """, unsafe_allow_html=True)
