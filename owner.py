@@ -14,7 +14,7 @@ from typing import Collection, Mapping, Sequence
 import config
 from track_record import Prediction, to_utc
 
-LATE_AFTER = timedelta(minutes=30)       # GitHub often starts scheduled runs 5 to 20 minutes late
+LATE_AFTER = timedelta(minutes=30)       # GitHub's own schedule often starts runs 5 to 20 minutes late
 STOPPED_AFTER = timedelta(hours=2)
 DAY = timedelta(days=1)
 
@@ -71,30 +71,42 @@ class LaneHealth:
     pending: int                          # logged, not scored yet (normally the forming candle)
     scored_day: int                       # closes scored in the last 24 hours
     hits_day: int
+    logged_day: int = 0                   # closes in the last 24 hours that got a forecast
+    closes_day: int = 0                   # closes in the last 24 hours
 
     @property
     def hit_rate_day(self) -> float | None:
         return self.hits_day / self.scored_day if self.scored_day else None
 
+    @property
+    def coverage_day(self) -> float | None:
+        """Share of the last day's closes that got a forecast; gaps mean runs were missed."""
+        return self.logged_day / self.closes_day if self.closes_day else None
 
-def lane_health(key: str, version: str, record: Sequence[Prediction], now: datetime) -> LaneHealth:
+
+def lane_health(key: str, version: str, record: Sequence[Prediction], now: datetime,
+                candle: timedelta) -> LaneHealth:
     """How one timeframe's forecasts are keeping up.
 
     Every run logs the close of the candle forming at the time, which is still
     ahead. While the job runs, the newest target is in the future or only just
     past; once it stops, the newest target falls further and further behind.
+    Coverage counts the gaps that the newest target alone can't show.
     """
+    closes_day = DAY // candle
     if not record:
-        return LaneHealth(key, version, JobState.NO_DATA, None, 0, 0, 0)
+        return LaneHealth(key, version, JobState.NO_DATA, None, 0, 0, 0, 0, closes_day)
     now = to_utc(now)
     latest = max(p.target_time for p in record)
     lag = now - latest
     state = (JobState.ON_SCHEDULE if lag <= LATE_AFTER
              else JobState.LATE if lag <= STOPPED_AFTER else JobState.STOPPED)
-    day = [p for p in record if p.is_verified and now - p.target_time <= DAY]
+    past_day = [p for p in record if timedelta(0) <= now - p.target_time < DAY]
+    scored = [p for p in past_day if p.is_verified]
     return LaneHealth(key, version, state, latest,
                       pending=sum(not p.is_verified for p in record),
-                      scored_day=len(day), hits_day=sum(bool(p.direction_correct) for p in day))
+                      scored_day=len(scored), hits_day=sum(bool(p.direction_correct) for p in scored),
+                      logged_day=len({p.target_time for p in past_day}), closes_day=closes_day)
 
 
 # ==============================================================================

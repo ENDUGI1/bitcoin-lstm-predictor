@@ -59,7 +59,7 @@ CACHE_TTL_CONTEXT = 90      # 1D/1W/1M context candles on the chart
 # secrets). Without those secrets they go to this local file instead.
 TRACK_RECORD_FALLBACK_PATH = "prediction_log.json"
 TRACK_RECORD_WINDOW = 500   # most recent forecasts the statistics cover
-TRACK_RECORD_TTL = 60       # seconds between verification passes per server
+TRACK_RECORD_TTL = 300      # seconds a record read is reused between closes (each read costs egress)
 TRACK_RECORD_TABLE_ROWS = 12
 
 # ==================== CHART CONTEXT ====================
@@ -71,7 +71,7 @@ CONTEXT_CANDLE_LIMIT = 500
 # Models a retrain replaced: their records no longer grow, so a long cache is fine.
 ARCHIVE_WINDOW = 20_000     # forecasts read per retired model (about seven months of 15m candles)
 ARCHIVE_MODELS = 6          # most recent retired versions listed per timeframe
-ARCHIVE_TTL = 3600
+ARCHIVE_TTL = 86_400        # a retired record is frozen; 20k rows hourly would use up the egress quota
 
 # ==================== VISUALIZATION ====================
 # Chart Configuration

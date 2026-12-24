@@ -168,7 +168,7 @@ forecast pauses, because Yahoo has no order-flow data.
 ### Always on
 
 Streamlit Cloud puts idle apps to sleep, so the dashboard alone would only log
-forecasts while someone has it open. A scheduled GitHub Actions workflow
+forecasts while someone has it open. A GitHub Actions workflow
 ([`forecast.yml`](.github/workflows/forecast.yml)) runs
 [`scripts/run_forecast_job.py`](scripts/run_forecast_job.py) every 15 minutes
 instead. Each run:
@@ -182,10 +182,20 @@ instead. Each run:
 
 Every step is safe to repeat. Only the first forecast per candle is stored,
 and only the run that stored it sends the alert, so overlapping or late runs
-never double up. GitHub sometimes delays or skips scheduled runs; that leaves
-gaps, and since the gaps depend on GitHub's load rather than on the market,
-they can't flatter the record. The dashboard still logs forecasts too, so the
-two cover for each other.
+never double up.
+
+GitHub's own schedule turned out to be too unreliable to rely on: in December
+2026 the "every 15 minutes" schedule started about six runs a day, and the
+morning brief arrived around noon. So the database starts the job instead.
+`pg_cron` in Supabase
+([migration](supabase/migrations/20261224060000_dispatch_forecast_job.sql))
+calls GitHub's `workflow_dispatch` API at :00, :15, :30 and :45, and once more
+at 00:03 UTC with the brief. GitHub's schedule
+([`forecast-schedule.yml`](.github/workflows/forecast-schedule.yml)) stays on
+as a fallback without the brief, so the brief never arrives twice. Missed runs
+leave gaps, and since the gaps depend on the scheduler rather than on the
+market, they can't flatter the record. The dashboard logs forecasts too, so
+they all cover for each other.
 
 Setup: add these repository secrets under *Settings → Secrets and variables →
 Actions*, then start the workflow once from the *Actions* tab.
@@ -197,9 +207,20 @@ Actions*, then start the workflow once from the *Actions* tab.
 | `TELEGRAM_BOT_TOKEN` | optional: token from @BotFather |
 | `TELEGRAM_CHAT_ID` | optional: the chat that receives alerts and the brief |
 
-GitHub pauses scheduled workflows after 60 days without repository activity
-and emails a warning first; re-enable it from the *Actions* tab. Scheduled
-runs are free on public repositories.
+To let Supabase start the job on time:
+
+1. Apply the migration (it does nothing until step 3).
+2. On GitHub, create a fine-grained personal access token for this repository
+   only, with the single permission **Actions: Read and write**.
+3. In the Supabase dashboard, open *Vault* (under *Integrations*), add a new
+   secret named `github_actions_token` and paste the token as its value.
+
+GitHub answers each dispatch with `204`; failures show in
+`net._http_response`, and the owner console shows how many of the last day's
+closes got a forecast. Renew the token before it expires. GitHub disables
+scheduled workflows after 60 days without commits; that only stops the
+fallback, because `forecast.yml` has no schedule of its own. Actions minutes
+are free on public repositories.
 
 ### Monthly retrain, behind a quality gate
 
@@ -229,7 +250,8 @@ One-time setup: *Settings → Actions → General → Workflow permissions*, tic
 A page for the site owner only, at `?page=owner`. It is not linked from the
 dashboard and stays locked until a password is set in the app's secrets. It
 shows whether the scheduled job is keeping up on each timeframe (newest
-forecast, closes waiting to be scored, the last 24 hours), sends a Telegram
+forecast, how many of the last day's closes got one, closes waiting to be
+scored, the last 24 hours' hit rate), sends a Telegram
 test message, and lets the owner turn on RSI and MACD-cross alerts for that
 browser tab, sent at most once per trigger per candle. Telegram credentials
 come from the secrets, so nothing is typed into a public page.
@@ -341,7 +363,7 @@ two typefaces, strict 4/8 pt grid, WCAG AA contrast, full
 | Context data | OKX · Hyperliquid · Bybit · CoinMetrics community API · alternative.me · blockchain.info — all public, no API keys |
 | Macro data | New York Fed Markets API (FRED as the fallback) · federalreserve.gov · CME Fed funds futures (via Yahoo Finance) · ForexFactory weekly calendar · RSS from the Fed, Cointelegraph, Decrypt, The Block, Bitcoin Magazine — all public, no API keys |
 | Persistence | Supabase Postgres via its REST API, behind row-level security. Local JSON file when not configured |
-| Scheduling | GitHub Actions cron, every 15 minutes |
+| Scheduling | Supabase pg_cron → GitHub Actions `workflow_dispatch`, every 15 minutes |
 | Testing | pytest · GitHub Actions |
 | Notifications | Telegram Bot API (alerts and the daily brief) |
 
@@ -443,13 +465,14 @@ workarounds:
 ├── docs/hero.png                     # README screenshot
 ├── scripts/train_forecaster.py       # Reproducible training and walk-forward evaluation
 ├── scripts/run_forecast_job.py       # Runs the scheduled job (GitHub Actions entry point)
-├── supabase/migrations/              # Track record schema + row-level security policies
+├── supabase/migrations/              # Track record schema, row-level security, the 15-minute scheduler
 ├── requirements.txt                  # Pinned runtime dependencies
 ├── requirements-dev.txt              # + test tooling
 ├── pytest.ini
 ├── tests/                            # Offline unit tests + shipped-model checks
 ├── .github/workflows/tests.yml       # CI: install pinned deps, compile, test
-├── .github/workflows/forecast.yml    # Every 15 min: log, score, alert; daily brief
+├── .github/workflows/forecast.yml    # The job: log, score, alert; daily brief (started by Supabase pg_cron)
+├── .github/workflows/forecast-schedule.yml  # Fallback: GitHub's own 15-minute schedule
 ├── .github/workflows/retrain.yml     # Monthly: retrain, gate, test, open a pull request
 └── .streamlit/
     ├── config.toml                   # Streamlit theme + server config

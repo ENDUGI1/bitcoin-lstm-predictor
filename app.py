@@ -145,12 +145,23 @@ def _binance_closes(targets):
     return tr.binance_closes(targets, config.BINANCE_BASE_URL, config.BINANCE_SYMBOL)
 
 
-@st.cache_data(ttl=config.TRACK_RECORD_TTL, show_spinner=False)
-def load_track_record(model_version: str):
-    """(record newest first, error reason or None), scoring forecasts that have come due."""
+@st.cache_data(ttl=config.TRACK_RECORD_TTL, show_spinner=False, max_entries=12)
+def load_track_record(model_version: str, slot: int):
+    """(record newest first, error reason or None), scoring forecasts that have come due.
+
+    ``slot`` (``Timeframe.slot``) is part of the key, so the first run after a
+    close reads the record again; in between, one read serves every visitor for
+    ``TRACK_RECORD_TTL``. Each read returns up to 500 rows, and Supabase's free
+    plan meters that egress.
+    """
     record, err = mi.safe(tr.load_record, get_prediction_store(), model_version,
                           config.TRACK_RECORD_WINDOW, _binance_closes)
     return record or [], err
+
+
+def track_record_for(tf: timeframes.Timeframe):
+    """``load_track_record`` for the candle forming now on ``tf``."""
+    return load_track_record(tf.version, tf.slot(datetime.now(timezone.utc)))
 
 
 @st.cache_data(ttl=config.ARCHIVE_TTL, show_spinner=False)
@@ -166,7 +177,7 @@ def scoreboard_rows(tfs: Sequence[timeframes.Timeframe]) -> list[scoreboard.Scor
     rows = []
     for t in tfs:
         model, _ = mi.safe(load_forecaster, t.artifact)
-        record, _ = load_track_record(t.version)
+        record, _ = track_record_for(t)
         rows.append(scoreboard.score_row(t, model, record))
     return rows
 
@@ -1094,7 +1105,7 @@ def main():
             forecast_view.render_forecast(forecast, current_price, log_html, model.meta.get("lean"))
 
     # ===== TRACK RECORD =====
-    record, record_err = load_track_record(tf.version)
+    record, record_err = track_record_for(tf)
     track_record_view.render(record, record_err, config.TRACK_RECORD_TABLE_ROWS,
                              lean_threshold=model.lean_threshold if model else None)
     track_record_view.render_archive([(v, *load_archived(v)) for v in tf.retired[:config.ARCHIVE_MODELS]])

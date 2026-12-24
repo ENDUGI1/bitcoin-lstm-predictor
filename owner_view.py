@@ -77,22 +77,26 @@ def _job_section(store, lanes: Sequence[Timeframe], now: datetime) -> None:
     for tf in lanes:
         record, err = mi.safe(store.recent, tf.version, RECORD_LIMIT)
         if err:
-            rows.append([tf.name, styles.pill("Unreadable", "down"), "—", "—", "—", err])
+            rows.append([tf.name, styles.pill("Unreadable", "down"), "—", "—", "—", "—", err])
             continue
-        h = owner.lane_health(tf.key, tf.version, record, now)
+        h = owner.lane_health(tf.key, tf.version, record, now, tf.candle)
         rows.append([
             tf.name, styles.pill(h.state.value, STATE_VARIANT[h.state]),
             f"{h.latest_target:%d %b %H:%M}" if h.latest_target else "—",
+            f"{h.logged_day}/{h.closes_day} ({h.coverage_day:.0%})",
             f"{h.pending}",
             f"{h.hits_day}/{h.scored_day} ({h.hit_rate_day:.0%})" if h.scored_day else "none",
             tf.version,
         ])
-    _md(styles.table(["Timeframe", "Status", "Newest target (UTC)", "Not scored yet", "Last 24h right",
-                      "Model"], rows, numeric=(3, 4)))
+    _md(styles.table(["Timeframe", "Status", "Newest target (UTC)", "Closes logged, 24h", "Not scored yet",
+                      "Last 24h right", "Model"], rows, numeric=(3, 4, 5)))
     _md(styles.note(
         "Each run logs the forming candle's close, so the newest target sits in the future while the job "
         "runs. <em>Late</em> means more than 30 minutes behind, <em>Stopped</em> more than two hours. "
-        "GitHub pauses scheduled workflows after 60 days without commits; re-enable it in the Actions tab."))
+        "Closes logged below 100% means runs were missed: the Supabase scheduler starts the job every "
+        "15 minutes once its GitHub token is in Vault, and GitHub's own, less punctual schedule backs it up. "
+        "GitHub disables that fallback after 60 days without commits; re-enable "
+        "<em>forecast (GitHub schedule)</em> in the Actions tab."))
 
 
 def _telegram_section(secrets: owner.OwnerSecrets, now: datetime) -> None:

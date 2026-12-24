@@ -10,6 +10,7 @@ from owner import JobState, Trigger
 from track_record import Prediction
 
 NOW = datetime(2026, 12, 12, 6, 20, tzinfo=timezone.utc)
+QUARTER, HOUR, FOUR_HOURS = timedelta(minutes=15), timedelta(hours=1), timedelta(hours=4)
 
 
 def prediction(target: datetime, actual: float | None = None, p_up: float = 0.6) -> Prediction:
@@ -47,7 +48,7 @@ def test_newest_target_still_ahead_means_on_schedule():
               prediction(NOW - timedelta(minutes=5), actual=101.0),       # right: closed higher
               prediction(NOW - timedelta(minutes=20), actual=99.0)]       # wrong
 
-    h = owner.lane_health("15m", "gbm-q-v1", record, NOW)
+    h = owner.lane_health("15m", "gbm-q-v1", record, NOW, QUARTER)
 
     assert h.state is JobState.ON_SCHEDULE
     assert h.latest_target == NOW + timedelta(minutes=10)
@@ -61,20 +62,42 @@ def test_newest_target_still_ahead_means_on_schedule():
     (timedelta(hours=2, minutes=1), JobState.STOPPED),
 ])
 def test_falling_behind_turns_late_then_stopped(behind, state):
-    assert owner.lane_health("1h", "v", [prediction(NOW - behind)], NOW).state is state
+    assert owner.lane_health("1h", "v", [prediction(NOW - behind)], NOW, HOUR).state is state
 
 
 def test_only_the_last_day_counts_as_recently_scored():
     record = [prediction(NOW - timedelta(hours=23), actual=101.0),
               prediction(NOW - timedelta(hours=25), actual=101.0)]
 
-    assert owner.lane_health("4h", "v", record, NOW).scored_day == 1
+    assert owner.lane_health("4h", "v", record, NOW, FOUR_HOURS).scored_day == 1
 
 
 def test_no_forecasts_yet():
-    h = owner.lane_health("4h", "v", [], NOW)
+    h = owner.lane_health("4h", "v", [], NOW, FOUR_HOURS)
 
     assert h.state is JobState.NO_DATA and h.latest_target is None and h.hit_rate_day is None
+    assert (h.logged_day, h.closes_day, h.coverage_day) == (0, 6, 0.0)
+
+
+def test_coverage_counts_the_last_days_closes_that_got_a_forecast():
+    last_close = datetime(2026, 12, 12, 6, 15, tzinfo=timezone.utc)
+    every_other = [prediction(last_close - i * QUARTER, actual=101.0) for i in range(0, 96, 2)]
+    too_old = [prediction(last_close - timedelta(days=1), actual=101.0)]
+    still_forming = [prediction(last_close + QUARTER)]
+
+    h = owner.lane_health("15m", "v", every_other + too_old + still_forming, NOW, QUARTER)
+
+    assert (h.logged_day, h.closes_day, h.coverage_day) == (48, 96, 0.5)
+
+
+@pytest.mark.parametrize("candle, closes", [(QUARTER, 96), (HOUR, 24), (FOUR_HOURS, 6)])
+def test_a_job_that_never_misses_covers_every_close(candle, closes):
+    newest = datetime(2026, 12, 12, 4, 0, tzinfo=timezone.utc)    # a close on every grid
+    record = [prediction(newest - i * candle, actual=101.0) for i in range(closes)]
+
+    h = owner.lane_health("x", "v", record, newest + timedelta(minutes=5), candle)
+
+    assert (h.logged_day, h.closes_day, h.coverage_day) == (closes, closes, 1.0)
 
 
 # ---------- indicator triggers ----------

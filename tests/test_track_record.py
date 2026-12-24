@@ -384,6 +384,19 @@ def test_supabase_store_outcome_update_targets_only_unverified_rows():
     assert call["headers"]["Authorization"] == "Bearer eyJlegacy"
 
 
+def test_supabase_reads_fetch_only_the_columns_a_forecast_needs():
+    full = {**forecast(actual=101.0).to_record(), "id": 7, "created_at": "2026-12-11T08:00:30+00:00"}
+    needed = {k: full[k] for k in tr.SupabaseStore.COLUMNS.split(",")}
+    session = RecordingSession(payload=[needed])
+    store = tr.SupabaseStore("https://proj.supabase.co", "k", session=session)
+
+    got = store.recent("v1", 5) + store.pending(T0 + 2 * tr.CANDLE)
+
+    assert all(c["params"]["select"] == tr.SupabaseStore.COLUMNS for c in session.calls)
+    assert set(needed) < set(full)                                   # id, created_at ... stay behind
+    assert all(p.is_verified and p.direction_correct is not None for p in got)
+
+
 def test_make_store_prefers_supabase_when_configured(tmp_path):
     fallback = str(tmp_path / "log.json")
 

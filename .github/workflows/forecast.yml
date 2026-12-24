@@ -2,23 +2,26 @@ name: forecast
 
 # Logs every 15-minute forecast to the track record, scores past ones and
 # sends Telegram alerts, whether or not anyone has the dashboard open.
-# GitHub may delay or skip scheduled runs under load; a skipped run only
-# leaves a gap in the record. GitHub also pauses schedules after 60 days
-# without repository activity (it emails first; re-enable under Actions).
+#
+# The Supabase scheduler (supabase/migrations/*_dispatch_forecast_job.sql)
+# starts it on time through workflow_dispatch: every 15 minutes, plus the
+# daily brief at 00:03 UTC (07:03 WIB). forecast-schedule.yml calls it on
+# GitHub's own schedule as a fallback. That schedule is late or skipped under
+# load and GitHub disables it after 60 days without commits; this workflow
+# has no schedule, so it is never disabled. A skipped run only leaves a gap;
+# a doubled run changes nothing, because the job is idempotent.
 on:
-  schedule:
-    - cron: "*/15 * * * *"   # log, score, alert on high-conviction calls
-    - cron: "3 0 * * *"      # ... plus the daily brief (00:03 UTC = 07:03 WIB)
   workflow_dispatch:
     inputs:
       brief:
         description: Also send the daily brief
         type: boolean
         default: false
-
-concurrency:
-  group: forecast            # one run at a time; a late run waits instead of racing
-  cancel-in-progress: false
+  workflow_call:
+    inputs:
+      brief:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +30,9 @@ jobs:
   forecast:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: forecast        # one run at a time, however it was started; a late run waits
+      cancel-in-progress: false
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
@@ -45,10 +51,10 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: steps.setup.outputs.ready == 'true'
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: steps.setup.outputs.ready == 'true'
         with:
           python-version: "3.12"
@@ -63,5 +69,5 @@ jobs:
       - name: Run forecast job
         if: steps.setup.outputs.ready == 'true'
         env:
-          BRIEF: ${{ github.event.schedule == '3 0 * * *' || inputs.brief == true }}
+          BRIEF: ${{ inputs.brief == true }}
         run: python scripts/run_forecast_job.py $([ "$BRIEF" = "true" ] && echo --brief)

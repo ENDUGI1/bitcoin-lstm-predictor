@@ -220,6 +220,9 @@ class SupabaseStore:
 
     label = "Supabase"
     TABLE = "predictions"
+    # Reads fetch only what scoring and the views use. Every byte returned counts
+    # against the free plan's 5 GB monthly egress, and these reads repeat all day.
+    COLUMNS = "model_version,target_time,base_price,predicted_close,actual_close,p_up,range_low,range_high"
 
     def __init__(self, url: str, key: str, session: requests.Session | None = None):
         self.endpoint = f"{url.rstrip('/')}/rest/v1/{self.TABLE}"
@@ -245,6 +248,7 @@ class SupabaseStore:
 
     def pending(self, now: datetime) -> list[Prediction]:
         rows = self._call("GET", params={
+            "select": self.COLUMNS,
             "actual_close": "is.null", "target_time": f"lte.{to_utc(now).isoformat()}",
             "order": "target_time.asc", "limit": "500",
         })
@@ -266,6 +270,7 @@ class SupabaseStore:
         while len(rows) < limit:
             size = min(self.PAGE, limit - len(rows))
             page = self._call("GET", params={
+                "select": self.COLUMNS,
                 "model_version": f"eq.{model_version}", "order": "target_time.desc",
                 "limit": str(size), "offset": str(len(rows)),
             })
