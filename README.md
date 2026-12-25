@@ -222,6 +222,14 @@ scheduled workflows after 60 days without commits; that only stops the
 fallback, because `forecast.yml` has no schedule of its own. Actions minutes
 are free on public repositories.
 
+The dashboard itself is kept awake too: Supabase starts
+[`keep-awake.yml`](.github/workflows/keep-awake.yml) every 6 hours, which opens
+the app in a browser and presses the wake button if it finds it asleep. The same
+migration requests my [Tiketin](https://github.com/ENDUGI1/Tiketin) demo during
+the day, so its free host doesn't sleep either. To stop either one, run
+`select cron.unschedule('keep-btc-forecaster-awake')` or
+`select cron.unschedule('keep-tiketin-awake')`.
+
 ### Monthly retrain, behind a quality gate
 
 A second workflow ([`retrain.yml`](.github/workflows/retrain.yml)) retrains
@@ -465,6 +473,7 @@ workarounds:
 ├── docs/hero.png                     # README screenshot
 ├── scripts/train_forecaster.py       # Reproducible training and walk-forward evaluation
 ├── scripts/run_forecast_job.py       # Runs the scheduled job (GitHub Actions entry point)
+├── scripts/keep_awake.py             # Opens the dashboard so Streamlit Cloud doesn't put it to sleep
 ├── supabase/migrations/              # Track record schema, row-level security, the 15-minute scheduler
 ├── requirements.txt                  # Pinned runtime dependencies
 ├── requirements-dev.txt              # + test tooling
@@ -473,6 +482,7 @@ workarounds:
 ├── .github/workflows/tests.yml       # CI: install pinned deps, compile, test
 ├── .github/workflows/forecast.yml    # The job: log, score, alert; daily brief (started by Supabase pg_cron)
 ├── .github/workflows/forecast-schedule.yml  # Fallback: GitHub's own 15-minute schedule
+├── .github/workflows/keep-awake.yml  # Every 6 hours: visit the dashboard (started by Supabase pg_cron)
 ├── .github/workflows/retrain.yml     # Monthly: retrain, gate, test, open a pull request
 └── .streamlit/
     ├── config.toml                   # Streamlit theme + server config

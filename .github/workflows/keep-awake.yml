@@ -1,0 +1,33 @@
+name: keep awake
+
+# Visits the dashboard in a real browser, because Streamlit Community Cloud puts
+# an app to sleep after 12 hours without a visitor. The Supabase scheduler
+# (supabase/migrations/*_keep_demos_awake.sql) starts it every 6 hours. It has
+# no schedule of its own: GitHub disables those after 60 days without commits.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keep-awake
+  cancel-in-progress: false
+
+jobs:
+  visit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The runner already has Chrome, so no browser is downloaded.
+      - name: Install Playwright
+        run: pip install playwright==1.66.1
+
+      - name: Visit the dashboard
+        run: python scripts/keep_awake.py
