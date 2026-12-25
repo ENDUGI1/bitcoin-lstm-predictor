@@ -224,9 +224,9 @@ are free on public repositories.
 
 The dashboard itself is kept awake too: Supabase starts
 [`keep-awake.yml`](.github/workflows/keep-awake.yml) every 6 hours, which opens
-the app in a browser and presses the wake button if it finds it asleep. The same
-migration requests my [Tiketin](https://github.com/ENDUGI1/Tiketin) demo during
-the day, so its free host doesn't sleep either. To stop either one, run
+the app in a browser and presses the wake button if it finds it asleep. It also
+requests my [Tiketin](https://github.com/ENDUGI1/Tiketin) demo every 10 minutes,
+so its free host doesn't sleep either. To stop either one, run
 `select cron.unschedule('keep-btc-forecaster-awake')` or
 `select cron.unschedule('keep-tiketin-awake')`.
 
